@@ -1,0 +1,71 @@
+"""Generate selective PAPER decisions from completed broker candles only."""
+import argparse  # Command-line options.
+from datetime import datetime, timezone, timedelta  # UTC timing.
+from sqlalchemy import select  # Database queries.
+from database import initialize, SessionLocal, Prediction, Candle, Tick  # Database models.
+from config import SYMBOLS, CANDLE_MINUTES, MAX_AGE_SECONDS  # Shared settings.
+from ml import load_candles, latest_score  # ML features and trained model.
+
+
+def run(asset):  # Evaluates the most recently completed candle.
+    now = datetime.now(timezone.utc)  # Current UTC time.
+    with SessionLocal() as db:  # Opens database session.
+        latest_tick = db.scalar(select(Tick).where(Tick.asset==asset).order_by(Tick.received_time.desc()).limit(1))  # Latest tick.
+        if latest_tick is None:  # No live data yet.
+            return 'WAIT: no broker ticks collected'  # Safe no-trade result.
+        if (now-latest_tick.received_time).total_seconds() > MAX_AGE_SECONDS:  # Checks feed freshness.
+            return 'WAIT: broker feed stale or market closed'  # No stale trading signal.
+    d = load_candles(asset)  # Loads broker-built candles.
+    if d.empty:  # No completed candles available.
+        return 'WAIT: no candles'  # Safe result.
+    completed = d[d.index + timedelta(minutes=CANDLE_MINUTES) <= now]  # Excludes still-forming candles.
+    if len(completed) < 25:  # Needs sufficient historical context.
+        return f'WAIT: only {len(completed)} completed candles'  # No prediction yet.
+    last_time = completed.index[-1]  # Last completed candle start.
+    if (now-(last_time+timedelta(minutes=CANDLE_MINUTES))).total_seconds() > 120:  # Checks candle freshness.
+        return 'WAIT: completed candle too old or missing interval'  # Avoids gaps.
+    score = latest_score(asset,completed)  # Loads model and predicts next-candle upward score.
+    if score is None:  # Model missing or insufficient features.
+        return 'WAIT: train model after collecting 300 labeled candles'  # Explicit status.
+    signal = 'UP' if score >= 0.70 else 'DOWN' if score <= 0.30 else 'WAIT'  # Experimental abstention rules.
+    price = float(completed.close.iloc[-1])  # Uses completed candle close as reference.
+    with SessionLocal() as db:  # Opens database transaction.
+        existing = db.scalar(select(Prediction).where(Prediction.asset==asset,Prediction.candle_time==last_time))  # Checks duplicate.
+        if existing is not None:  # Signal already recorded.
+            return 'Already evaluated this candle'  # No duplicate row.
+        db.add(Prediction(asset=asset,candle_time=last_time,score=score,signal=signal,price=price))  # Saves paper decision.
+        db.commit()  # Persists record.
+    return f'{asset} {signal} score={score:.3f} reference_price={price:.3f}'  # Terminal output.
+
+def resolve(asset):  # Measures next-candle direction accuracy after the outcome exists.
+    d = load_candles(asset)  # Loads all recorded candles.
+    if d.empty:  # No data available.
+        return 'No candles to evaluate'  # Safe status.
+    times = list(d.index)  # Ordered candle start timestamps.
+    positions = {t:i for i,t in enumerate(times)}  # Finds candle position by timestamp.
+    now = datetime.now(timezone.utc)  # Current time.
+    with SessionLocal() as db:  # Opens database session.
+        pending = db.scalars(select(Prediction).where(Prediction.asset==asset,Prediction.resolved==False)).all()  # Pending predictions.
+        count = 0  # Tracks resolved records.
+        for row in pending:  # Checks each prediction.
+            i = positions.get(row.candle_time)  # Locates reference candle.
+            if i is None or i+1 >= len(d):  # Requires the next candle.
+                continue  # Keeps unresolved.
+            if times[i+1] - times[i] != timedelta(minutes=CANDLE_MINUTES):  # Rejects session gaps.
+                continue  # Does not score next-day gaps as next-candle predictions.
+            if times[i+1]+timedelta(minutes=CANDLE_MINUTES) > now:  # Requires next candle completed.
+                continue  # Avoids future information.
+            up = float(d.close.iloc[i+1]) > float(d.close.iloc[i])  # Actual next-candle direction.
+            row.correct = (up if row.signal=='UP' else not up) if row.signal!='WAIT' else None  # Scores only trades.
+            row.resolved = True  # Marks outcome as known.
+            count += 1  # Increments resolved count.
+        db.commit()  # Saves outcomes.
+    return f'Resolved {count} historical paper decisions'  # Terminal result.
+
+if __name__=='__main__':  # Runs only from terminal.
+    parser=argparse.ArgumentParser()  # Creates argument parser.
+    parser.add_argument('command',choices=['predict','resolve'])  # Selects operation.
+    parser.add_argument('--asset',choices=SYMBOLS,required=True)  # Requires instrument.
+    args=parser.parse_args()  # Reads arguments.
+    initialize()  # Ensures database tables exist.
+    print((run if args.command=='predict' else resolve)(args.asset))  # Executes operation.
