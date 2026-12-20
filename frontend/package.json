@@ -1,0 +1,1 @@
+{"name":"live-scalping-dashboard","private":true,"version":"1.0.0","type":"module","scripts":{"dev":"vite --host 0.0.0.0","build":"vite build"},"dependencies":{"react":"^18.3.1","react-dom":"^18.3.1","lightweight-charts":"^4.2.3"},"devDependencies":{"vite":"^5.4.0"}}
