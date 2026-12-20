@@ -1,0 +1,59 @@
+"""PostgreSQL table definitions. SQLAlchemy creates tables on first use."""
+from datetime import datetime, timezone  # UTC timestamps for auditability.
+from sqlalchemy import create_engine, Column, Integer, BigInteger, String, Float, DateTime, Boolean, UniqueConstraint  # SQL types.
+from sqlalchemy.orm import DeclarativeBase, sessionmaker  # ORM utilities.
+from config import DB_URL  # Database connection string.
+
+engine = create_engine(DB_URL, pool_pre_ping=True)  # Opens connections as needed.
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)  # Creates DB sessions.
+
+class Base(DeclarativeBase):  # Base class for all tables.
+    pass
+
+class Tick(Base):  # Stores individual broker market updates.
+    __tablename__ = 'ticks'  # PostgreSQL table name.
+    id = Column(BigInteger, primary_key=True, autoincrement=True)  # Unique tick row.
+    asset = Column(String(30), nullable=False, index=True)  # Market identifier.
+    price = Column(Float, nullable=False)  # Received last-traded price.
+    event_time = Column(DateTime(timezone=True), nullable=False)  # Exchange-reported trade time.
+    received_time = Column(DateTime(timezone=True), nullable=False)  # Local callback receipt time.
+    age_ms = Column(Float, nullable=False)  # Event-to-receipt age; not pure network latency.
+
+class Candle(Base):  # Stores 15-minute candles assembled from received ticks.
+    __tablename__ = 'candles'  # PostgreSQL table name.
+    id = Column(BigInteger, primary_key=True, autoincrement=True)  # Unique row ID.
+    asset = Column(String(30), nullable=False)  # Market identifier.
+    start_time = Column(DateTime(timezone=True), nullable=False)  # Candle start in UTC.
+    open = Column(Float, nullable=False)  # First tick price in interval.
+    high = Column(Float, nullable=False)  # Highest tick price in interval.
+    low = Column(Float, nullable=False)  # Lowest tick price in interval.
+    close = Column(Float, nullable=False)  # Last tick price in interval.
+    ticks = Column(Integer, nullable=False, default=1)  # Number of received ticks.
+    __table_args__ = (UniqueConstraint('asset', 'start_time', name='uq_candle_asset_start'),)  # No duplicate candle intervals.
+
+class Prediction(Base):  # Stores paper-only model decisions and outcomes.
+    __tablename__ = 'predictions'  # PostgreSQL table name.
+    id = Column(BigInteger, primary_key=True, autoincrement=True)  # Unique prediction.
+    asset = Column(String(30), nullable=False)  # Market identifier.
+    candle_time = Column(DateTime(timezone=True), nullable=False)  # Completed candle start.
+    score = Column(Float, nullable=False)  # Uncalibrated probability-like model output.
+    signal = Column(String(12), nullable=False)  # UP, DOWN or WAIT.
+    price = Column(Float, nullable=False)  # Reference close, not executable fill.
+    target = Column(Float)  # Illustrative ATR target.
+    stop = Column(Float)  # Illustrative ATR stop.
+    resolved = Column(Boolean, nullable=False, default=False)  # Whether next candle is known.
+    correct = Column(Boolean)  # Direction correctness, excluding WAIT.
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))  # Creation time.
+    __table_args__ = (UniqueConstraint('asset', 'candle_time', name='uq_prediction_asset_candle'),)  # Avoid duplicates.
+
+class NewsSnapshot(Base):  # Stores descriptive recent headline sentiment.
+    __tablename__ = 'news_snapshots'  # PostgreSQL table name.
+    id = Column(BigInteger, primary_key=True, autoincrement=True)  # Unique snapshot.
+    asset = Column(String(30), nullable=False)  # Market identifier.
+    captured_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))  # Retrieval time.
+    headline_count = Column(Integer, nullable=False)  # Count of valid timestamped headlines.
+    sentiment = Column(Float)  # Average headline tone, not predicted return.
+
+
+def initialize():  # Creates missing tables without dropping existing data.
+    Base.metadata.create_all(engine)  # Executes CREATE TABLE IF NOT EXISTS behavior.
