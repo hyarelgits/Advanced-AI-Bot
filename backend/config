@@ -1,0 +1,11 @@
+"""Shared settings for the broker feed, database, AI and API."""
+import os  # Reads environment variables without hardcoding secrets.
+from pathlib import Path  # Provides stable paths to model files.
+
+BASE = Path(__file__).resolve().parent  # Folder containing the backend.
+DB_URL = os.getenv('DATABASE_URL', 'postgresql+psycopg://marketbot:local_dev_change_me@localhost:5432/marketbot')  # Local DB.
+MODEL_DIR = BASE / 'models'  # Folder for trained model files.
+MODEL_DIR.mkdir(exist_ok=True)  # Creates model folder if missing.
+SYMBOLS = ('nifty', 'sensex', 'wti', 'natural_gas')  # Names supported by the dashboard.
+MAX_AGE_SECONDS = 2.0  # Experimental freshness limit, not guaranteed latency.
+CANDLE_MINUTES = 15  # Training/prediction uses 15-minute candles.
