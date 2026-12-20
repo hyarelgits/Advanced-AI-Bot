@@ -1,0 +1,74 @@
+"""DhanHQ WebSocket -> PostgreSQL tick/candle pipeline. Read-only, no orders."""
+import os  # Reads credentials and verified instrument identifiers.
+from datetime import datetime, timezone, timedelta  # Timestamp arithmetic.
+import pandas as pd  # Parses timezone-aware trade timestamps.
+from sqlalchemy import select  # Queries existing candle rows.
+from dhanhq import DhanContext, MarketFeed  # Official market-feed SDK.
+from database import initialize, SessionLocal, Tick, Candle  # PostgreSQL models.
+from config import CANDLE_MINUTES, MAX_AGE_SECONDS  # Freshness settings.
+
+CLIENT_ID = os.getenv('DHAN_CLIENT_ID', '').strip()  # Secret-free client identifier.
+TOKEN = os.getenv('DHAN_ACCESS_TOKEN', '').strip()  # Sensitive access token.
+ASSET = os.getenv('MARKET_ASSET', 'nifty').strip()  # Dashboard asset label.
+SECURITY_ID = os.getenv('DHAN_SECURITY_ID', '').strip()  # Verified Dhan instrument ID.
+SEGMENT = os.getenv('DHAN_SEGMENT', 'IDX').strip().upper()  # SDK exchange segment.
+if not CLIENT_ID or not TOKEN or not SECURITY_ID:  # Ensures authentication settings exist.
+    raise SystemExit('Set DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN and DHAN_SECURITY_ID first.')  # Safe failure.
+if ASSET not in ('nifty','sensex','wti','natural_gas'):  # Restricts asset labels.
+    raise SystemExit('Invalid MARKET_ASSET.')  # Safe failure.
+if SEGMENT not in ('IDX','NSE','BSE','MCX','NSE_FNO','BSE_FNO'):  # Validates SDK segment.
+    raise SystemExit('Invalid DHAN_SEGMENT.')  # Safe failure.
+
+initialize()  # Creates PostgreSQL tables before receiving ticks.
+context = DhanContext(CLIENT_ID, TOKEN)  # Authenticates the feed.
+instruments = [(getattr(MarketFeed, SEGMENT), SECURITY_ID, MarketFeed.Ticker)]  # One verified instrument.
+last_event = None  # Tracks most recent exchange event timestamp.
+
+def on_message(instance, message):  # Handles one decoded WebSocket event.
+    global last_event  # Allows updates to last_event.
+    if not isinstance(message, dict) or message.get('LTP') is None:  # Ignores non-price packets.
+        return  # No database update for irrelevant packets.
+    received = datetime.now(timezone.utc)  # Records local callback time.
+    try:  # Validates price and event timestamp.
+        price = float(message['LTP'])  # Converts latest price to float.
+        stamp = pd.Timestamp(message['LTT'])  # Parses broker-reported last-trade time.
+        if stamp.tzinfo is None:  # Refuses to guess timezone of a naive timestamp.
+            print('WAIT: exchange timestamp has no timezone', flush=True)  # Logs missing timing information.
+            return  # Rejects unverifiable timestamp.
+        event = stamp.to_pydatetime().astimezone(timezone.utc)  # Converts event time to UTC.
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:  # Catches malformed packets.
+        print(f'WAIT: invalid price or timestamp: {type(exc).__name__}', flush=True)  # Safe diagnostic.
+        return  # Rejects invalid data.
+    age = (received-event).total_seconds()  # Computes event-to-receipt age.
+    if age < -1 or age > MAX_AGE_SECONDS:  # Rejects future/stale data.
+        print(f'WAIT: stale or skewed event, age={age:.3f}s', flush=True)  # Warns without trading.
+        return  # Prevents stale tick ingestion.
+    if last_event is not None and event < last_event:  # Detects out-of-order event timestamps.
+        print('WAIT: out-of-order tick', flush=True)  # Warns about feed ordering.
+        return  # Rejects older event.
+    last_event = event  # Remembers the newest accepted event timestamp.
+    bucket = event.replace(minute=(event.minute//CANDLE_MINUTES)*CANDLE_MINUTES, second=0, microsecond=0)  # Candle start.
+    with SessionLocal() as db:  # Opens one transaction for tick and candle update.
+        db.add(Tick(asset=ASSET,price=price,event_time=event,received_time=received,age_ms=age*1000))  # Saves real tick.
+        candle = db.scalar(select(Candle).where(Candle.asset==ASSET,Candle.start_time==bucket))  # Finds current candle.
+        if candle is None:  # First tick of this 15-minute interval.
+            db.add(Candle(asset=ASSET,start_time=bucket,open=price,high=price,low=price,close=price,ticks=1))  # Starts candle.
+        else:  # Additional tick within the same interval.
+            candle.high = max(candle.high,price)  # Updates high.
+            candle.low = min(candle.low,price)  # Updates low.
+            candle.close = price  # Updates most recent price.
+            candle.ticks += 1  # Increments tick count.
+        db.commit()  # Saves tick and candle atomically.
+    print(f'{ASSET} | {received.isoformat()} | price={price} | reported_age_ms={age*1000:.1f}', flush=True)  # Shows feed.
+
+feed = MarketFeed(context,instruments,version='v2',on_message=on_message)  # Builds persistent WebSocket client.
+print('Connecting to DhanHQ live feed. READ-ONLY. Ctrl+C to stop.',flush=True)  # Startup message.
+try:  # Runs until the user stops the process.
+    feed.run_forever()  # Processes broker events.
+except KeyboardInterrupt:  # Handles Ctrl+C.
+    print('Feed stopped.',flush=True)  # Confirms shutdown.
+finally:  # Attempts to release network resources.
+    try:  # SDK may already have closed the socket.
+        feed.close_connection()  # Closes connection.
+    except Exception:  # Ignores errors during shutdown.
+        pass  # Ends gracefully.
