@@ -1,0 +1,35 @@
+"""Read-only RSS headline-tone snapshots. Not trained into the ML model."""
+from datetime import datetime, timezone  # UTC timestamps.
+import calendar  # Converts published time tuples to Unix timestamps.
+import feedparser  # Parses RSS documents.
+import requests  # Retrieves public RSS data.
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer  # Simple tone classifier.
+from urllib.parse import urlencode  # Safely encodes search queries.
+from database import SessionLocal, NewsSnapshot  # Stores news summary in PostgreSQL.
+
+QUERIES = {'nifty':'NIFTY India stock market Fed RBI crude oil', 'sensex':'Sensex India stock market Fed RBI',
+           'wti':'WTI crude oil OPEC inventories US dollar', 'natural_gas':'natural gas EIA storage LNG weather'}  # Asset searches.
+
+def update_news(asset):  # Collects recent, timestamped headlines for one asset.
+    query = QUERIES[asset]  # Chooses a relevant financial news query.
+    params = urlencode({'q':query+' when:1d','hl':'en-US','gl':'US','ceid':'US:en'})  # RSS search parameters.
+    url = 'https://news.google.com/rss/search?' + params  # Public RSS endpoint.
+    response = requests.get(url,timeout=12,headers={'User-Agent':'Mozilla/5.0'})  # Downloads with a timeout.
+    response.raise_for_status()  # Raises an error if the HTTP request failed.
+    feed = feedparser.parse(response.content)  # Parses RSS entries.
+    now = datetime.now(timezone.utc).timestamp()  # Current UTC Unix time.
+    analyzer = SentimentIntensityAnalyzer()  # Creates headline sentiment analyzer.
+    scores = []  # Holds only recent valid headline scores.
+    for entry in feed.entries[:30]:  # Limits work to the first 30 entries.
+        published = entry.get('published_parsed')  # Reads publication timestamp.
+        if published is None:  # Excludes undated headlines.
+            continue  # Avoids treating undated news as fresh.
+        age = now - calendar.timegm(published)  # Computes headline age in seconds.
+        if not 0 <= age <= 86400:  # Keeps only last 24 hours.
+            continue  # Excludes stale or future-dated headlines.
+        scores.append(analyzer.polarity_scores(entry.get('title',''))['compound'])  # Computes descriptive tone.
+    tone = sum(scores)/len(scores) if scores else None  # Avoids dividing by zero.
+    with SessionLocal() as db:  # Opens database transaction.
+        db.add(NewsSnapshot(asset=asset,headline_count=len(scores),sentiment=tone))  # Saves snapshot.
+        db.commit()  # Persists the snapshot.
+    return {'headline_count':len(scores),'sentiment':tone}  # Returns summary.
