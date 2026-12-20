@@ -1,0 +1,80 @@
+"""Train and evaluate a simple directional model using only stored broker candles."""
+import argparse  # Parses training commands from terminal.
+import joblib  # Saves and loads the trained model.
+import numpy as np  # Numerical operations.
+import pandas as pd  # Time-series feature calculations.
+from sklearn.ensemble import RandomForestClassifier  # Baseline ML classifier.
+from sklearn.metrics import accuracy_score, balanced_accuracy_score  # Out-of-sample evaluation.
+from sqlalchemy import select  # Safe database queries.
+from datetime import datetime, timezone, timedelta  # Completed candle timing.
+from config import MODEL_DIR, SYMBOLS  # Shared settings.
+from database import initialize, SessionLocal, Candle  # Database access.
+
+FEATURES = ['ret1', 'ret2', 'ret3', 'ema_gap', 'range_pct', 'volatility']  # Model input columns.
+
+def load_candles(asset):  # Loads candles in chronological order.
+    with SessionLocal() as db:  # Opens a database session.
+        rows = db.scalars(select(Candle).where(Candle.asset == asset).order_by(Candle.start_time)).all()  # Reads candles.
+        data = [{'time':r.start_time,'open':r.open,'high':r.high,'low':r.low,'close':r.close} for r in rows]  # Builds records.
+    if not data:  # Stops when no real market data has been collected.
+        return pd.DataFrame()  # Returns an empty table.
+    return pd.DataFrame(data).set_index('time').sort_index()  # Uses UTC candle times as index.
+
+def feature_frame(df):  # Computes features using only present and past candles.
+    d = df.copy()  # Protects the original data.
+    d['ret1'] = d.close.pct_change(1)  # Previous one-candle return.
+    d['ret2'] = d.close.pct_change(2)  # Previous two-candle return.
+    d['ret3'] = d.close.pct_change(3)  # Previous three-candle return.
+    ema20 = d.close.ewm(span=20, adjust=False).mean()  # Short trend average.
+    ema64 = d.close.ewm(span=64, adjust=False).mean()  # Longer trend average.
+    d['ema_gap'] = (ema20 - ema64) / d.close  # Relative trend separation.
+    d['range_pct'] = (d.high - d.low) / d.close  # Candle range normalized by price.
+    d['volatility'] = d['ret1'].rolling(20).std()  # Recent return variability.
+    next_close = d.close.shift(-1)  # Next candle close, used ONLY to label history.
+    d['label'] = (next_close > d.close).astype(float)  # One means next close is higher.
+    d.loc[next_close.isna(), 'label'] = np.nan  # Latest candle has no future label yet.
+    return d.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES)  # Removes invalid inputs.
+
+def train(asset):  # Fits a model on earlier candles and tests on later candles.
+    raw = load_candles(asset)  # Loads only broker-collected candles.
+    if raw.empty:  # No market history exists.
+        raise ValueError('No collected candles')  # Do not train on invented data.
+    raw = raw[raw.index + timedelta(minutes=15) <= datetime.now(timezone.utc)]  # Excludes current unfinished candle.
+    d = feature_frame(raw)  # Computes features on completed candles only.
+    labeled = d.dropna(subset=['label'])  # Removes the unknown latest outcome.
+    if len(labeled) < 300:  # Requires at least 300 labeled observations.
+        raise ValueError(f'Only {len(labeled)} labeled candles; collect at least 300 first.')  # No synthetic training data.
+    n = len(labeled)  # Total labeled observations.
+    a, b = int(n*0.7), int(n*0.85)  # Chronological 70/15/15 boundaries.
+    training = labeled.iloc[:a-1]  # Purges label crossing the first boundary.
+    validation = labeled.iloc[a:b-1]  # Keeps validation separate.
+    testing = labeled.iloc[b:]  # Reserves newest period for final testing.
+    model = RandomForestClassifier(n_estimators=150, max_depth=4, min_samples_leaf=10, random_state=42, n_jobs=2)  # Conservative baseline.
+    model.fit(training[FEATURES], training.label.astype(int))  # Learns only from older labeled candles.
+    vp = model.predict_proba(validation[FEATURES])[:,1]  # Scores validation data.
+    tp = model.predict_proba(testing[FEATURES])[:,1]  # Scores untouched test data.
+    baseline = max(testing.label.mean(), 1-testing.label.mean())  # Majority-class benchmark.
+    report = {'asset':asset,'training_rows':len(training),'validation_rows':len(validation),'test_rows':len(testing),
+              'validation_accuracy':float(accuracy_score(validation.label,(vp>=0.5).astype(int))),
+              'test_accuracy':float(accuracy_score(testing.label,(tp>=0.5).astype(int))),
+              'test_balanced_accuracy':float(balanced_accuracy_score(testing.label,(tp>=0.5).astype(int))),
+              'test_majority_baseline':float(baseline)}  # Records honest evaluation numbers.
+    joblib.dump({'model':model,'features':FEATURES,'report':report}, MODEL_DIR / f'{asset}.joblib')  # Saves evaluated model.
+    print(report)  # Prints accuracy and baseline to terminal.
+
+def latest_score(asset, completed):  # Returns model score for the latest completed candle.
+    path = MODEL_DIR / f'{asset}.joblib'  # Finds the saved model file.
+    if not path.exists():  # No trained model means no prediction.
+        return None  # Signals WAIT rather than inventing a score.
+    d = feature_frame(completed)  # Computes features on completed candles only.
+    if d.empty:  # Checks enough history exists for feature calculation.
+        return None  # No prediction without features.
+    saved = joblib.load(path)  # Loads ONLY your own locally generated trusted model.
+    return float(saved['model'].predict_proba(d[FEATURES].iloc[-1:])[0,1])  # Next-candle upward score.
+
+if __name__ == '__main__':  # Executes only when invoked directly.
+    parser = argparse.ArgumentParser()  # Creates command-line parser.
+    parser.add_argument('--asset', choices=SYMBOLS, required=True)  # Requires market selection.
+    args = parser.parse_args()  # Reads command-line arguments.
+    initialize()  # Creates tables if missing.
+    train(args.asset)  # Trains and evaluates selected market.
