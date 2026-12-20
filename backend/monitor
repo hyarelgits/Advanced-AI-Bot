@@ -1,0 +1,33 @@
+"""Periodic paper prediction, outcome resolution and news updates. No orders."""
+import argparse  # Parses market selection.
+import time  # Controls monitoring intervals.
+from datetime import datetime, timezone, timedelta  # UTC clock.
+from ml import load_candles  # Reads stored candles.
+from predict import run, resolve  # Paper decision functions.
+from news import update_news  # Recent news-tone collector.
+from database import initialize  # Creates tables.
+from config import SYMBOLS  # Supported markets.
+
+def cycle(asset):  # Executes one monitoring cycle.
+    try:  # Isolates news failure from price-model processing.
+        print('NEWS:', update_news(asset), flush=True)  # Saves and prints headline tone.
+    except Exception as error:  # Handles unavailable RSS feeds.
+        print(f'NEWS UNAVAILABLE: {type(error).__name__}', flush=True)  # No invented sentiment.
+    try:  # Checks existing predictions before creating new ones.
+        print('CHECK:', resolve(asset), flush=True)  # Resolves completed next candles.
+        print('PREDICT:', run(asset), flush=True)  # Generates new paper signal if data is fresh.
+    except Exception as error:  # Keeps monitor alive on transient errors.
+        print(f'PREDICTION ERROR: {type(error).__name__}: {error}', flush=True)  # Diagnostic.
+
+if __name__=='__main__':  # Terminal entry point.
+    parser=argparse.ArgumentParser()  # Creates CLI parser.
+    parser.add_argument('--asset',choices=SYMBOLS,required=True)  # Market to monitor.
+    args=parser.parse_args()  # Reads arguments.
+    initialize()  # Ensures database tables exist.
+    print('Paper monitor running every 60 seconds. Ctrl+C to stop.',flush=True)  # Startup message.
+    try:  # Runs continuously until interrupted.
+        while True:  # Repeats without placing orders.
+            cycle(args.asset)  # Runs one cycle.
+            time.sleep(60)  # Waits one minute before checking again.
+    except KeyboardInterrupt:  # Handles Ctrl+C.
+        print('Monitor stopped.',flush=True)  # Clean shutdown message.
