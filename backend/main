@@ -1,0 +1,71 @@
+"""FastAPI read-only dashboard endpoints; no brokerage or order API."""
+from contextlib import asynccontextmanager  # Manages application startup.
+from datetime import datetime, timezone, timedelta  # UTC timestamps.
+from fastapi import FastAPI, HTTPException  # REST API framework.
+from fastapi.middleware.cors import CORSMiddleware  # Allows local React development.
+from sqlalchemy import select, func  # Database queries.
+from database import initialize, SessionLocal, Tick, Candle, Prediction, NewsSnapshot  # Database models.
+from config import SYMBOLS, CANDLE_MINUTES  # Shared settings.
+
+@asynccontextmanager
+async def lifespan(app):  # Executes once when FastAPI starts.
+    initialize()  # Creates missing PostgreSQL tables.
+    yield  # Allows requests until application shutdown.
+
+app=FastAPI(title='Live Broker AI Paper Dashboard',lifespan=lifespan)  # Creates API.
+app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['GET'],allow_headers=['*'])  # Local UI only.
+
+@app.get('/api/health')  # Health-check endpoint.
+def health():  # Returns basic API status.
+    return {'status':'ok','mode':'paper-only','data_source':'DhanHQ broker feed'}  # No fabricated market data.
+
+@app.get('/api/markets')  # Lists supported dashboard markets.
+def markets():  # Returns market identifiers.
+    return list(SYMBOLS)  # Names only, not a claim that all feeds are connected.
+
+@app.get('/api/candles/{asset}')  # Returns broker-collected candles.
+def candles(asset:str):  # Handles one market request.
+    if asset not in SYMBOLS:  # Validates market.
+        raise HTTPException(404,'Unknown market')  # Rejects invalid asset.
+    with SessionLocal() as db:  # Opens database session.
+        rows=db.scalars(select(Candle).where(Candle.asset==asset).order_by(Candle.start_time.desc()).limit(500)).all()  # Latest candles.
+        return [{'time':int(r.start_time.timestamp()),'open':r.open,'high':r.high,'low':r.low,'close':r.close} for r in reversed(rows)]  # Chart format.
+
+@app.get('/api/status/{asset}')  # Returns latest price and measured feed age.
+def status(asset:str):  # Handles one market request.
+    if asset not in SYMBOLS:  # Validates market.
+        raise HTTPException(404,'Unknown market')  # Rejects invalid asset.
+    with SessionLocal() as db:  # Opens database session.
+        tick=db.scalar(select(Tick).where(Tick.asset==asset).order_by(Tick.received_time.desc()).limit(1))  # Latest tick.
+        if tick is None:  # No live data has been received.
+            return {'connected':False,'message':'No broker ticks recorded'}  # Honest empty status.
+        age=(datetime.now(timezone.utc)-tick.received_time).total_seconds()  # Seconds since last callback.
+        return {'connected':age<=2,'last_price':tick.price,'received_at':tick.received_time,
+                'seconds_since_received':round(age,3),'reported_age_ms':tick.age_ms}  # Diagnostic status.
+
+@app.get('/api/predictions/{asset}')  # Returns paper decisions.
+def predictions(asset:str):  # Handles one market request.
+    if asset not in SYMBOLS:  # Validates market.
+        raise HTTPException(404,'Unknown market')  # Rejects invalid asset.
+    with SessionLocal() as db:  # Opens database session.
+        rows=db.scalars(select(Prediction).where(Prediction.asset==asset).order_by(Prediction.candle_time.desc()).limit(100)).all()  # Recent decisions.
+        return [{'time':r.candle_time,'signal':r.signal,'score':r.score,'price':r.price,
+                 'resolved':r.resolved,'correct':r.correct} for r in rows]  # JSON output.
+
+@app.get('/api/accuracy/{asset}')  # Returns measured paper direction accuracy.
+def accuracy(asset:str):  # Handles one market request.
+    if asset not in SYMBOLS:  # Validates market.
+        raise HTTPException(404,'Unknown market')  # Rejects invalid asset.
+    with SessionLocal() as db:  # Opens database session.
+        rows=db.scalars(select(Prediction).where(Prediction.asset==asset,Prediction.resolved==True,Prediction.signal!='WAIT')).all()  # Resolved calls.
+        wins=sum(r.correct is True for r in rows)  # Counts correct directional calls.
+        return {'evaluated':len(rows),'correct':wins,'accuracy':wins/len(rows) if rows else None,
+                'note':'Next-candle direction only; not scalping win rate or net profit.'}  # No fake accuracy.
+
+@app.get('/api/news/{asset}')  # Returns latest descriptive news sentiment.
+def news(asset:str):  # Handles one market request.
+    if asset not in SYMBOLS:  # Validates market.
+        raise HTTPException(404,'Unknown market')  # Rejects invalid asset.
+    with SessionLocal() as db:  # Opens database session.
+        row=db.scalar(select(NewsSnapshot).where(NewsSnapshot.asset==asset).order_by(NewsSnapshot.captured_at.desc()).limit(1))  # Latest snapshot.
+        return {'headline_count':row.headline_count,'sentiment':row.sentiment,'captured_at':row.captured_at} if row else {'headline_count':0,'sentiment':None}  # Empty if missing.
