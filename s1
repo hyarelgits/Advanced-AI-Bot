@@ -109,3 +109,47 @@ Once both values show SET, we'll test your Dhan API connection before starting f
 
 
 
+======================
+
+
+cd ~/Advanced-AI-Bot/backend
+nano .env
+ 
+Step 3: Paste your credentials:
+
+
+
+env isn’t fully supported. Syntax highlighting is based on Shell.
+
+DHAN_CLIENT_ID=your_actual_client_id
+DHAN_ACCESS_TOKEN=paste_your_complete_long_token_here
+MARKET_ASSET=nifty
+DHAN_SECURITY_ID=13
+DHAN_SEGMENT=IDX
+In Ubuntu Terminal, you can usually paste using Ctrl + Shift + V.
+
+Step 4: Save:
+
+Ctrl + O
+Enter
+Ctrl + X
+Step 5: Protect the file:
+
+
+
+chmod 600 .env
+Make sure .env is listed in your .gitignore.
+
+Important
+Your token can contain hundreds of characters. That's normal. You don't need to shorten it.
+
+Never share your actual token in chat or screenshots.
+
+Once you've saved the .env file, tell me "Done".
+
+We'll verify that Python reads it correctly without displaying your credentials.
+
+
+
+
+
