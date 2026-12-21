@@ -1,0 +1,42 @@
+Hyarel, now we've found the actual issue. ✅
+
+Your terminal shows:
+
+
+
+Connecting to DhanHQ live feed. READ-ONLY. Ctrl+C to stop.
+Connection closed!
+What this means
+✅ feed.py starts successfully.
+✅ PostgreSQL tables exist.
+❌ The Dhan WebSocket connection closes immediately.
+❌ No market ticks are being stored.
+The problem is now with the Dhan WebSocket connection, not PostgreSQL.
+
+The message Connection closed! alone does not tell us whether authentication, subscription, or another connection issue caused it.
+
+Next step: Check the Dhan WebSocket code
+Let's inspect the relevant section of feed.py.
+
+Run this command in your Ubuntu terminal:
+
+
+
+grep -n -E 'MarketFeed|DhanContext|instruments|connect|run_forever|disconnect|close|except|on_message' feed.py
+This will show the relevant lines and their line numbers.
+
+Your next action
+Run that one command and share the output.
+
+I'll use it to identify why the connection closes and give you the exact correction.
+
+We won't repeat the PostgreSQL or environment setup.
+
+
+
+
+
+
+
+
+
