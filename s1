@@ -147,6 +147,58 @@ Never share your actual token in chat or screenshots.
 
 Once you've saved the .env file, tell me "Done".
 
+
+999999999999999999
+
+
+Next step: Verify your .env file
+You are already in:
+
+
+
+/root/Advanced-AI-Bot/backend
+Execute this single command:
+
+
+
+python3 -c "from dotenv import load_dotenv; import os; load_dotenv('.env'); print({k: ('SET' if os.getenv(k) else 'MISSING') for k in ['DHAN_CLIENT_ID', 'DHAN_ACCESS_TOKEN', 'MARKET_ASSET', 'DHAN_SECURITY_ID', 'DHAN_SEGMENT']})"
+Expected output if your .env file is configured correctly:
+
+
+
+{
+ 'DHAN_CLIENT_ID': 'SET',
+ 'DHAN_ACCESS_TOKEN': 'SET',
+ 'MARKET_ASSET': 'SET',
+ 'DHAN_SECURITY_ID': 'SET',
+ 'DHAN_SEGMENT': 'SET'
+}
+If you see:
+
+
+
+ModuleNotFoundError: No module named 'dotenv'
+Install it:
+
+
+
+pip install python-dotenv
+Note: The Expected: command not found error occurred because you typed Expected output into the terminal. That is explanatory text, not a command.
+
+Your next action
+Run the verification command and share only the SET/MISSING results.
+
+Do not share your actual Dhan Client ID or access token.
+
+
+
+
+
+
+
+
+
+
 We'll verify that Python reads it correctly without displaying your credentials.
 
 
