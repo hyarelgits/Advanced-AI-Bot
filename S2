@@ -1,0 +1,78 @@
+Hyarel, now let's move toward connecting your Dhan NIFTY 50 live market feed to PostgreSQL.
+
+We have already:
+
+✅ Installed dhanhq 2.3.0.
+✅ Installed python-dotenv.
+✅ Created the .env file.
+✅ Passed the feed.py syntax check.
+✅ Identified the segment correction: DHAN_SEGMENT=IDX.
+Step 1: Verify the corrected segment
+In your Ubuntu terminal, run:
+
+
+
+python3 -c "from dotenv import load_dotenv; import os; load_dotenv('.env'); from dhanhq import MarketFeed; s=os.getenv('DHAN_SEGMENT','').strip().upper(); print('Security ID:',os.getenv('DHAN_SECURITY_ID')); print('Segment:',s); print('SDK segment supported:',hasattr(MarketFeed,s))"
+Expected output:
+
+
+
+Security ID: 13
+Segment: IDX
+SDK segment supported: True
+If you still see Nifty or False, correct DHAN_SEGMENT=IDX in .env before proceeding.
+
+Step 2: Check PostgreSQL
+Run:
+
+
+
+sudo systemctl status postgresql --no-pager
+Look for an active service. On Ubuntu, active (exited) can also be normal for the PostgreSQL service wrapper.
+
+Step 3: Check Python dependencies
+Run:
+
+
+
+python3 -c "import dhanhq, sqlalchemy, psycopg2, dotenv; print('All required packages installed')"
+If successful:
+
+
+
+All required packages installed
+If you receive ModuleNotFoundError, send me the exact error. We'll install the missing dependency.
+
+Step 4: Check database connectivity
+Your feed.py imports:
+
+
+
+from database import initialize, SessionLocal, Tick, Candle
+Before starting the feed, we need to confirm that database.py connects to your PostgreSQL database correctly.
+
+Run:
+
+
+
+python3 -c "from database import engine; from sqlalchemy import text; c=engine.connect(); print('PostgreSQL:',c.execute(text('SELECT 1')).scalar()); c.close()"
+Expected output:
+
+
+
+PostgreSQL: 1
+This confirms that SQLAlchemy can connect to PostgreSQL.
+
+What happens after these checks?
+We'll test:
+
+Dhan WebSocket: Receive live NIFTY 50 market data.
+PostgreSQL: Save received ticks and candles.
+FastAPI: Retrieve stored market data.
+React dashboard: Display NIFTY price movements.
+We will not enable automatic order placement during these tests.
+
+Your next action
+Run Steps 1 through 4 and share the output.
+
+Once the database connection succeeds, we'll inspect the remaining feed.py logic before starting the live feed.
