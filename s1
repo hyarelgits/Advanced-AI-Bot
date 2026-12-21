@@ -197,6 +197,76 @@ Do not share your actual Dhan Client ID or access token.
 
 
 
+0000000000000000000
+
+Excellent, Hyarel! ✅ Your .env configuration is working correctly.
+
+Your screenshot confirms:
+
+
+
+DHAN_CLIENT_ID: SET
+DHAN_ACCESS_TOKEN: SET
+MARKET_ASSET: SET
+DHAN_SECURITY_ID: SET
+DHAN_SEGMENT: SET
+You have successfully:
+
+✅ Created and activated your Python virtual environment.
+✅ Installed python-dotenv.
+✅ Configured your .env file.
+✅ Loaded all five variables successfully.
+Important: SET confirms the variables are present. It does not yet confirm that Dhan accepts your credentials.
+
+Next Step: Connect .env to feed.py
+Open your file:
+
+
+
+nano feed.py
+At the beginning of the file, make sure these lines exist:
+
+
+
+import os
+from dotenv import load_dotenv
+ 
+load_dotenv()
+Your credential configuration should look like this:
+
+
+
+CLIENT_ID = os.getenv('DHAN_CLIENT_ID', '').strip()
+TOKEN = os.getenv('DHAN_ACCESS_TOKEN', '').strip()
+ASSET = os.getenv('MARKET_ASSET', 'nifty').strip().lower()
+SECURITY_ID = os.getenv('DHAN_SECURITY_ID', '').strip()
+SEGMENT = os.getenv('DHAN_SEGMENT', 'IDX').strip().upper()
+Save using Ctrl + O, Enter, then Ctrl + X.
+
+Verify Python syntax
+Execute:
+
+
+
+python3 -m py_compile feed.py
+Expected result: No output means the file passed Python's syntax check.
+
+Your next action
+Run the syntax-check command and tell me whether it completes without errors.
+
+After that, we'll test your Dhan live market-data connection without placing any trades.
+
+Security reminder: Make sure the access token exposed earlier has been revoked and replaced.
+
+
+
+
+
+
+
+
+
+
 
 
 We'll verify that Python reads it correctly without displaying your credentials.
