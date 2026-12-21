@@ -32,7 +32,35 @@ I'll use it to identify why the connection closes and give you the exact correct
 
 We won't repeat the PostgreSQL or environment setup.
 
+========================
 
+
+Step 1: Check the installed Dhan SDK
+Your screenshot confirms you're using dhanhq version 2.3.0.
+
+Run this command in your Ubuntu terminal:
+
+
+
+python3 -c "import inspect; from dhanhq import MarketFeed; print(inspect.signature(MarketFeed.__init__)); print(inspect.signature(MarketFeed.run_forever))"
+This will show the parameters supported by your installed SDK.
+
+Step 2: What we're checking
+Your current code uses:
+
+
+
+MarketFeed(
+    context,
+    instruments,
+    version='v2',
+    on_message=on_message
+)
+We need to verify:
+
+Whether version='v2' is supported.
+Whether on_message is a supported callback.
+Whether run_forever() is the correct method for your SDK version
 
 
 
