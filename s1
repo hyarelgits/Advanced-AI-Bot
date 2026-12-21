@@ -5,3 +5,60 @@ python3 -c "import os; print({k: ('SET' if os.getenv(k) else 'MISSING') for k in
 python3 -c "import os; print({k: ('SET' if os.getenv(k) else 'MISSING') for k in ['DHAN_CLIENT_ID', 'DHAN_ACCESS_TOKEN', 'MARKET_ASSET', 'DHAN_SECURITY_ID', 'DHAN_SEGMENT']})"
 
 
+
+Step 1: Configure environment variables
+You are already in:
+
+
+
+/root/Advanced-AI-Bot/backend
+ 
+Execute these commands in your Ubuntu terminal, not inside feed.py:
+
+
+
+export DHAN_CLIENT_ID="YOUR_CLIENT_ID"
+export DHAN_ACCESS_TOKEN="YOUR_NEW_ACCESS_TOKEN"
+export MARKET_ASSET="nifty"
+export DHAN_SECURITY_ID="13"
+export DHAN_SEGMENT="IDX"
+Replace:
+
+YOUR_CLIENT_ID with your actual Dhan Client ID.
+YOUR_NEW_ACCESS_TOKEN with a newly generated Dhan access token.
+Security: Your previous screenshot exposed an access token. Revoke it before continuing. Avoid pasting the new token into chat.
+
+Step 2: Verify configuration
+After executing the commands, run:
+
+
+
+python3 -c "import os; print({k: ('SET' if os.getenv(k) else 'MISSING') for k in ['DHAN_CLIENT_ID', 'DHAN_ACCESS_TOKEN', 'MARKET_ASSET', 'DHAN_SECURITY_ID', 'DHAN_SEGMENT']})"
+Expected output
+
+
+{
+ 'DHAN_CLIENT_ID': 'SET',
+ 'DHAN_ACCESS_TOKEN': 'SET',
+ 'MARKET_ASSET': 'SET',
+ 'DHAN_SECURITY_ID': 'SET',
+ 'DHAN_SEGMENT': 'SET'
+}
+ 
+Step 3: What comes next?
+Once all five variables show SET, we will:
+
+Verify the Dhan WebSocket connection.
+Check whether live NIFTY 50 ticks arrive.
+Verify that feed.py stores market data in PostgreSQL.
+Connect the stored data to your FastAPI and React dashboard.
+For now, complete only Steps 1 and 2.
+
+Send me the verification output. Don't share your actual access token.
+
+
+
+
+
+
+
