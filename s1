@@ -1,1 +1,4 @@
 python3 -c "from dhanhq import MarketFeed; print([x for x in dir(MarketFeed) if x.isupper()])"
+
+python3 -c "import os; print({k: ('SET' if os.getenv(k) else 'MISSING') for k in ['DHAN_CLIENT_ID', 'DHAN_ACCESS_TOKEN', 'MARKET_ASSET', 'DHAN_SECURITY_ID', 'DHAN_SEGMENT']})"
+
