@@ -1,0 +1,48 @@
+Hyarel, let's move to the next stage: verifying that your Dhan NIFTY 50 feed is saving market data in PostgreSQL.
+
+We won't repeat the installation or configuration steps.
+
+Step 1: Open a second Ubuntu terminal
+Keep feed.py running in your first terminal.
+
+In the second terminal, execute:
+
+
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+Step 2: Check the database tables
+Execute:
+
+
+
+python3 -c "from database import engine; from sqlalchemy import inspect; print('Database tables:', inspect(engine).get_table_names())"
+This displays the tables available in your PostgreSQL database.
+
+Step 3: Check stored market data
+Your feed.py imports the Tick and Candle models.
+
+Execute:
+
+
+
+python3 -c "from database import SessionLocal, Tick, Candle; from sqlalchemy import select, func; db=SessionLocal(); print('Total ticks:',db.scalar(select(func.count()).select_from(Tick))); print('Total candles:',db.scalar(select(func.count()).select_from(Candle))); db.close()"
+Example output:
+
+
+
+Total ticks: 150
+Total candles: 5
+These are illustrative numbers, not actual results.
+
+Note: If the market is closed, you may not receive new live ticks. Historical data requires a separate API request.
+
+Step 4: What comes next?
+Once we confirm that PostgreSQL contains market data, we'll connect it to your FastAPI backend and React dashboard.
+
+Your next action
+Run Step 3 and share the output showing:
+
+Total ticks
+Total candles
+Then we'll proceed to displaying NIFTY 50 market data in your trading dashboard.
