@@ -70,6 +70,24 @@ Dhan WebSocket: Receive live NIFTY 50 market data.
 PostgreSQL: Save received ticks and candles.
 FastAPI: Retrieve stored market data.
 React dashboard: Display NIFTY price movements.
+
+
+-------------------
+
+
+Next step: Verify Python → PostgreSQL connection
+
+Your terminal is already in:
+
+/root/Advanced-AI-Bot/backend
+
+Execute this command:
+
+python3 -c "from database import engine; from sqlalchemy import text; c=engine.connect(); print('PostgreSQL connection:', c.execute(text('SELECT 1')).scalar()); c.close()"
+Expected output
+PostgreSQL connection: 1
+
+This confirms that your Python backend can connect to PostgreSQL.
 We will not enable automatic order placement during these tests.
 
 Your next action
