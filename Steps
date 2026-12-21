@@ -1,0 +1,513 @@
+Hyarel, let's start completely from the beginning, assuming you're a new learner. We'll set up your AI Trading Platform on Ubuntu, one step at a time.
+
+Your project uses:
+
+DhanHQ: Live market prices
+Python: Data processing and machine learning
+PostgreSQL: Database
+FastAPI: Backend APIs
+React + CSS: Frontend
+TradingView Lightweight Charts: Candlestick charts
+News analysis: Financial headline sentiment
+The initial implementation is for paper testing, not placing real trades.
+
+STEP 0: Download the complete project
+📥Download Live AI Trading Platform.zip
+
+The ZIP contains all the Python, React, HTML, CSS and configuration files.
+
+Project structure
+
+
+live_scalping_platform/
+│
+├── check_prerequisites.sh
+├── docker-compose.yml
+├── README.md
+│
+├── backend/
+│   ├── config.py
+│   ├── database.py
+│   ├── feed.py
+│   ├── ml.py
+│   ├── predict.py
+│   ├── news.py
+│   ├── monitor.py
+│   ├── main.py
+│   └── requirements.txt
+│
+└── frontend/
+    ├── index.html
+    ├── package.json
+    └── src/
+        ├── main.jsx
+        └── style.css
+The README.md contains the full guide, and the source files include explanatory comments.
+
+STEP 1: Check your Ubuntu VM
+Before installing anything, check what is already installed.
+
+Open your Ubuntu terminal.
+
+Run these commands one by one.
+
+1.1 Check Ubuntu version
+
+
+lsb_release -a
+1.2 Check Python
+
+
+python3 --version
+Expected: Python 3.10 or newer.
+
+1.3 Check pip
+
+
+python3 -m pip --version
+1.4 Check Docker
+
+
+docker --version
+1.5 Check Docker Compose
+
+
+docker compose version
+1.6 Check Node.js
+
+
+node --version
+Recommended: Node.js 20 or newer.
+
+1.7 Check npm
+
+
+npm --version
+1.8 Check system time synchronization
+
+
+timedatectl status
+Look for:
+
+
+
+System clock synchronized: yes
+Why is this important?
+
+Your trading bot needs accurate timestamps to distinguish fresh broker data from stale prices.
+
+STEP 2: Install missing Ubuntu prerequisites
+If Python, pip or the required utilities are missing, run:
+
+
+
+sudo apt update
+
+
+sudo apt install -y python3 python3-venv python3-pip unzip curl git ca-certificates chrony
+Enable clock synchronization:
+
+
+
+sudo systemctl enable --now chrony
+Verify:
+
+
+
+chronyc tracking
+Docker installation
+If Docker is missing, install Docker Engine and the Compose plugin using the https://docs.docker.com/engine/install/ubuntu/.
+
+Node.js installation
+If Node.js is missing or older than version 20, install a supported version from the https://nodejs.org/en/download.
+
+Do not reinstall software that is already working.
+
+STEP 3: Extract your project
+Download the ZIP file into your Ubuntu home directory.
+
+Open your terminal.
+
+3.1 Go to the home directory
+
+
+cd ~
+3.2 Extract the project
+
+
+unzip -o live_scalping_platform.zip
+3.3 Enter the project directory
+
+
+cd live_scalping_platform
+3.4 Check the files
+
+
+ls
+Expected:
+
+
+
+backend
+frontend
+docker-compose.yml
+README.md
+check_prerequisites.sh
+STEP 4: Start PostgreSQL
+PostgreSQL stores your market data and prediction results.
+
+4.1 Start the database
+Make sure you're inside:
+
+
+
+~/live_scalping_platform
+Run:
+
+
+
+sudo docker compose up -d postgres
+4.2 Check the container
+
+
+sudo docker compose ps
+4.3 Verify the database
+
+
+sudo docker compose exec postgres pg_isready -U marketbot -d marketbot
+Expected:
+
+
+
+accepting connections
+✅ PostgreSQL is ready.
+
+The included database credentials are for local development only.
+
+STEP 5: Install the Python backend
+5.1 Enter the backend directory
+
+
+cd ~/live_scalping_platform/backend
+5.2 Create a virtual environment
+
+
+python3 -m venv venv
+5.3 Activate it
+
+
+source venv/bin/activate
+Your terminal should display:
+
+
+
+(venv)
+5.4 Upgrade pip
+
+
+python3 -m pip install --upgrade pip
+5.5 Install Python dependencies
+
+
+python3 -m pip install -r requirements.txt
+This installs the libraries required for:
+
+FastAPI
+PostgreSQL connectivity
+DhanHQ
+Pandas and NumPy
+Scikit-learn
+News collection
+5.6 Create database tables
+
+
+python3 -c "from database import initialize; initialize(); print('Database tables created')"
+Expected:
+
+
+
+Database tables created
+STEP 6: Configure the live market feed
+Your application uses DhanHQ rather than Yahoo Finance for the initial broker-feed integration.
+
+You need:
+
+Dhan Client ID
+API access token
+Instrument Security ID
+Exchange segment
+Obtain the correct instrument details from the DhanHQ instrument list.
+dhanhq
+
+6.1 Enter your credentials
+Run these commands in your Ubuntu terminal:
+
+
+
+read -r -p "Dhan Client ID: " DHAN_CLIENT_ID
+
+
+read -r -s -p "Dhan Access Token: " DHAN_ACCESS_TOKEN
+
+
+printf '\n'
+
+
+read -r -p "Verified Dhan Security ID: " DHAN_SECURITY_ID
+
+
+read -r -p "SDK Segment: " DHAN_SEGMENT
+Export the values:
+
+
+
+export DHAN_CLIENT_ID DHAN_ACCESS_TOKEN DHAN_SECURITY_ID DHAN_SEGMENT
+For the initial NIFTY test:
+
+
+
+export MARKET_ASSET=nifty
+Never share your API access token in chat or screenshots.
+
+STEP 7: Start the live data feed
+Remain inside:
+
+
+
+~/live_scalping_platform/backend
+Run:
+
+
+
+python3 feed.py
+The program attempts to:
+
+Connect to DhanHQ.
+Receive market updates.
+Read the latest traded price.
+Check timestamps.
+Store accepted ticks in PostgreSQL.
+Build 15-minute candles.
+Keep this terminal running.
+
+Important: The live connection must be tested with your actual DhanHQ account during market hours. It has not yet been verified on your VM.
+
+STEP 8: Verify market data in PostgreSQL
+Open a second Ubuntu terminal.
+
+Run:
+
+
+
+cd ~/live_scalping_platform
+Then:
+
+
+
+sudo docker compose exec postgres psql -U marketbot -d marketbot -c "SELECT asset, price, event_time, received_time, age_ms FROM ticks ORDER BY id DESC LIMIT 5;"
+This should display actual received market records once the feed is working.
+
+If no rows appear, check the terminal running feed.py.
+
+STEP 9: Start FastAPI
+Open a third Ubuntu terminal.
+
+
+
+cd ~/live_scalping_platform/backend
+Activate the environment:
+
+
+
+source venv/bin/activate
+Start FastAPI:
+
+
+
+python3 -m uvicorn main:app --host 127.0.0.1 --port 8000
+Expected:
+
+
+
+Uvicorn running on http://127.0.0.1:8000
+Keep this terminal running.
+
+Test FastAPI
+Open Firefox inside Ubuntu:
+
+http://localhost:8000/docs
+
+You can also check:
+
+http://localhost:8000/api/health
+
+STEP 10: Start React
+Open a fourth Ubuntu terminal.
+
+10.1 Enter the frontend directory
+
+
+cd ~/live_scalping_platform/frontend
+10.2 Install frontend dependencies
+
+
+npm install
+10.3 Start React
+
+
+npm run dev
+Expected:
+
+
+
+Local: http://localhost:5173/
+10.4 Open the dashboard
+In Ubuntu Firefox, visit:
+
+http://localhost:5173
+
+Your dashboard can display:
+
+Market selection
+Broker-collected candlestick charts
+Latest received price
+Data freshness
+AI paper predictions
+News sentiment
+Measured directional accuracy
+Initially, some sections will be empty until actual data and predictions are available.
+
+STEP 11: Collect historical candles
+Your project starts without fabricated historical data.
+
+It builds 15-minute candles from the live feed.
+
+The initial machine-learning model requires at least 300 labeled completed candles.
+
+To check how many candles you've collected:
+
+
+
+cd ~/live_scalping_platform
+
+
+sudo docker compose exec postgres psql -U marketbot -d marketbot -c "SELECT asset, COUNT(*) FROM candles GROUP BY asset;"
+Do not start training until enough valid data exists.
+
+STEP 12: Train the AI model
+Open another Ubuntu terminal.
+
+
+
+cd ~/live_scalping_platform/backend
+Activate the environment:
+
+
+
+source venv/bin/activate
+Train NIFTY:
+
+
+
+python3 ml.py --asset nifty
+The initial model uses Random Forest.
+
+It separates historical data into:
+
+Dataset	Percentage
+Training	70%
+Validation	15%
+Testing	15%
+The program prints historical directional accuracy and a majority-class baseline.
+
+This is not yet a validated scalping win rate.
+
+STEP 13: Start AI and news monitoring
+Run:
+
+
+
+python3 monitor.py --asset nifty
+The monitor checks:
+
+Recent financial headlines
+Completed candles
+ML prediction scores
+UP, DOWN or WAIT decisions
+Actual next-candle outcomes
+The results are stored in PostgreSQL.
+
+STEP 14: View prediction accuracy
+Open:
+
+http://localhost:8000/api/accuracy/nifty
+
+The API reports:
+
+Number of evaluated predictions
+Number of correct predictions
+Measured directional accuracy
+The dashboard displays the same information.
+
+If no completed predictions exist, accuracy remains unavailable.
+
+STEP 15: Add the remaining markets
+Once NIFTY works, extend the feed configuration for:
+
+SENSEX
+WTI Crude Oil
+Natural Gas
+Each instrument requires a verified market-data source and instrument identifier.
+
+Important: If you intend to trade US WTI and Henry Hub natural gas futures, those require an appropriate licensed US futures feed. Indian MCX commodity contracts are different instruments.
+
+Final execution checklist
+Step	Task
+1	Check Ubuntu prerequisites
+2	Install missing software
+3	Extract project
+4	Start PostgreSQL
+5	Install Python dependencies
+6	Configure DhanHQ
+7	Start live market feed
+8	Verify database records
+9	Start FastAPI
+10	Start React
+11	Collect market candles
+12	Train ML model
+13	Start prediction monitoring
+14	Check accuracy
+15	Extend to other markets
+What has been verified?
+The Python source files passed syntax checking, and the project ZIP was validated.
+
+The complete system has not yet been run against your DhanHQ account or tested end to end on Ubuntu. We must verify those parts before trusting its data or predictions.
+
+Your first practical action
+Start with Step 1 only.
+
+Run:
+
+
+
+python3 --version
+python3 -m pip --version
+docker --version
+docker compose version
+node --version
+npm --version
+timedatectl status
+Share the output. We'll identify the missing prerequisites before installing or changing anything on your Ubuntu VM.
+
+
+
+
+
+Favicon typeFavicon type
+Sources
+
+Walk me through Step 1 on Ubuntu
+
+What if Docker isn’t installed?
+
+Explain how to download the project ZIP
