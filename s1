@@ -58,7 +58,54 @@ Send me the verification output. Don't share your actual access token.
 
 
 
+==================================
 
+
+Step 1: Configure your actual credentials
+
+In your Ubuntu terminal, execute:
+
+read -r -p "Enter Dhan Client ID: " DHAN_CLIENT_ID
+export DHAN_CLIENT_ID
+ 
+read -r -s -p "Enter new Dhan Access Token: " DHAN_ACCESS_TOKEN
+echo
+export DHAN_ACCESS_TOKEN
+
+Enter your actual Dhan Client ID and a newly generated access token when prompted.
+
+The token will remain hidden while typing.
+
+Important: Revoke the token exposed in your earlier screenshot before using a new one.
+
+Step 2: Verify without exposing credentials
+
+Run:
+
+python3 -c "import os; print('Client ID:', 'SET' if os.getenv('DHAN_CLIENT_ID') not in ('', 'YOUR_CLIENT_ID', None) else 'INVALID'); print('Token:', 'SET' if os.getenv('DHAN_ACCESS_TOKEN') not in ('', 'YOUR_NEW_ACCESS_TOKEN', None) else 'INVALID')"
+
+Expected output:
+
+Client ID: SET
+Token: SET
+
+This verifies that the values are no longer the example placeholders. It does not yet verify authentication with Dhan.
+
+Step 3: About the Expected: command not found error
+
+Your screenshot shows:
+
+Expected: command not found
+
+This happened because you typed the explanatory text Expected output into the terminal.
+
+Only execute commands shown inside Bash code blocks.
+
+Your next action
+
+Complete Steps 1 and 2.
+
+Once both values show SET, we'll test your Dhan API connection before starting feed.py.
 
 
 
