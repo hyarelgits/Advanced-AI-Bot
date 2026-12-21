@@ -24,3 +24,7 @@ If authentication succeeds:
 HTTP status: 200
 Authentication: ACCEPTED
 If Dhan rejects the request, you may receive a 401, 403, or another error status.
+
+
+
+pgrep -af "python.*feed.py"
