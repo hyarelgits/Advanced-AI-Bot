@@ -437,3 +437,11 @@ The access token previously shown in your screenshots should be revoked and repl
 Your database's Tick model must match the fields used above.
 This implementation is designed for read-only market data. It does not place orders.
 A successful WebSocket connection does not automatically mean that live ticks are arriving or being saved.
+
+
+
+    ------------------------
+
+
+
+    python3 -c "from dotenv import dotenv_values; v=dotenv_values('.env'); c=v.get('DHAN_CLIENT_ID',''); print('Client ID:', 'VALID FORMAT' if c and c not in ('YOUR_CLIENT_ID','YOUR_ACTUAL_CLIENT_ID') else 'PLACEHOLDER OR MISSING')"
