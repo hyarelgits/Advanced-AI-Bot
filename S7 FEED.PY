@@ -28,3 +28,9 @@ If Dhan rejects the request, you may receive a 401, 403, or another error status
 
 
 pgrep -af "python.*feed.py"
+
+
+==============
+
+
+python3 -c "import inspect; from dhanhq import MarketFeed; print(inspect.getsource(MarketFeed.subscribe_instruments))"
