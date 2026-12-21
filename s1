@@ -267,7 +267,77 @@ Security reminder: Make sure the access token exposed earlier has been revoked a
 
 
 
+================
 
+Step 1: Check Python syntax
+
+You are already in:
+
+/root/Advanced-AI-Bot/backend
+
+Your virtual environment (venv) is also active.
+
+Run this command:
+
+python3 -m py_compile feed.py
+
+Expected result:
+
+(venv) root@VM1:~/Advanced-AI-Bot/backend#
+
+If the terminal returns to the prompt without an error, your Python syntax is correct.
+
+Step 2: Verify Dhan configuration
+
+Run:
+
+python3 -c "from dotenv import load_dotenv; import os; load_dotenv('.env'); from dhanhq import MarketFeed; s=os.getenv('DHAN_SEGMENT',''); print('Security ID:', os.getenv('DHAN_SECURITY_ID')); print('Segment:', s); print('SDK segment supported:', hasattr(MarketFeed,s))"
+
+Expected output, assuming your .env contains 13 and IDX:
+
+Security ID: 13
+Segment: IDX
+SDK segment supported: True
+
+This checks the configuration, not whether Dhan accepts the instrument subscription.
+
+Step 3: Check PostgreSQL
+
+Your project uses PostgreSQL to store NIFTY market data.
+
+Run:
+
+sudo systemctl status postgresql --no-pager
+
+Look for:
+
+Active: active (running)
+
+On some Ubuntu installations, the PostgreSQL service may show active (exited) while its database cluster is running. That is not necessarily an error.
+
+Step 4: Start the market feed
+
+Once the previous checks pass, we can run:
+
+python3 feed.py
+
+Your intended data flow is:
+
+Dhan WebSocket → NIFTY ticks → PostgreSQL → FastAPI → React dashboard
+
+The feed should receive market data without placing orders, based on the read-only design shown in your feed.py.
+
+Before running it, we still need to confirm that its subscription and database-writing logic are correct.
+
+Your next action
+
+Execute Step 1 first:
+
+python3 -m py_compile feed.py
+
+Tell me whether you get an error or return directly to the terminal prompt.
+
+We'll proceed to the live connection after checking the configuration and PostgreSQL.
 
 We'll verify that Python reads it correctly without displaying your credentials.
 
