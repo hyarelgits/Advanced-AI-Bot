@@ -1,0 +1,20 @@
+# Start a local PostgreSQL container; this is development-only configuration.
+services:
+  postgres:
+    image: postgres:16  # PostgreSQL server version.
+    restart: unless-stopped  # Restart after VM reboot.
+    environment:
+      POSTGRES_USER: marketbot  # Database login name.
+      POSTGRES_PASSWORD: local_dev_change_me  # Change before remote use.
+      POSTGRES_DB: marketbot  # Initial database.
+    ports:
+      - "127.0.0.1:5432:5432"  # Expose only to this VM.
+    volumes:
+      - pgdata:/var/lib/postgresql/data  # Keep data between restarts.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marketbot -d marketbot"]
+      interval: 5s
+      retries: 10
+volumes:
+  pgdata:  # Named Docker volume for persistent database data.
+
