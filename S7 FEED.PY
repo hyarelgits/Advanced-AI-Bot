@@ -34,3 +34,9 @@ pgrep -af "python.*feed.py"
 
 
 python3 -c "import inspect; from dhanhq import MarketFeed; print(inspect.getsource(MarketFeed.subscribe_instruments))"
+
+
+==================
+
+
+python3 -c "from dhanhq import MarketFeed; print('IDX constant:', MarketFeed.IDX); print('Exchange segment:', MarketFeed.get_exchange_segment(MarketFeed.IDX))"
