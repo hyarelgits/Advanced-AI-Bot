@@ -1,0 +1,2 @@
+cd ~/Advanced-AI-Bot/backend
+grep -A 25 "class NewsSnapshot" database.py
