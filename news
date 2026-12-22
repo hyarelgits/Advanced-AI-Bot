@@ -1,2 +1,10 @@
 cd ~/Advanced-AI-Bot/backend
 grep -A 25 "class NewsSnapshot" database.py
+Run this command in your Ubuntu terminal:
+
+python3 -c "from database import SessionLocal,NewsSnapshot; from sqlalchemy import select,func; db=SessionLocal(); print('NIFTY news:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='nifty'))); print('WTI news:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='wti'))); db.close()"
+
+
+Expected format
+NIFTY news: 10
+WTI news: 8
