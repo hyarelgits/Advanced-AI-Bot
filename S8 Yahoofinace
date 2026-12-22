@@ -1,0 +1,395 @@
+2. Step 1: Install Yahoo Finance
+
+In your Ubuntu terminal:
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+
+Install:
+
+python3 -m pip install yfinance
+3. Step 2: Update .env
+
+Open:
+
+nano .env
+
+Keep your existing PostgreSQL settings.
+
+Add:
+
+MARKET_DATA_PROVIDER=yahoo
+MARKET_ASSET=nifty
+YAHOO_SYMBOL=^NSEI
+YAHOO_INTERVAL=1m
+YAHOO_PERIOD=1d
+YAHOO_POLL_SECONDS=60
+
+
+
+
+4. Step 3: Back up your existing feed.py
+
+Execute:
+
+cp feed.py feed_dhan_backup.py
+
+This preserves your Dhan implementation.
+
+5. Step 4: Create the Yahoo Finance feed
+
+Open:
+
+nano feed.py
+ 
+
+Replace its contents with:
+
+"""
+Yahoo Finance -> PostgreSQL 
+
+nano feed.py
+
+
+
+"""
+Yahoo Finance -> PostgreSQL market-data pipeline.
+
+Downloads NIFTY 50 one-minute candles.
+
+READ-ONLY:
+No trading orders are placed.
+"""
+
+# ============================================================
+# STEP 1: IMPORT LIBRARIES
+# ============================================================
+
+import os  # Reads environment variables.
+
+import time  # Controls polling frequency.
+
+import logging  # Displays application messages.
+
+from datetime import datetime, timezone  # Handles timestamps.
+
+import pandas as pd  # Processes market candles.
+
+import yfinance as yf  # Downloads Yahoo Finance data.
+
+from dotenv import load_dotenv  # Loads .env configuration.
+
+from sqlalchemy import select  # Queries database records.
+
+from database import initialize, SessionLocal, Candle  # Database access.
+
+
+# ============================================================
+# STEP 2: LOAD CONFIGURATION
+# ============================================================
+
+load_dotenv(override=True)
+
+ASSET = os.getenv(
+    "MARKET_ASSET",
+    "nifty"
+).strip().lower()
+
+SYMBOL = os.getenv(
+    "YAHOO_SYMBOL",
+    "^NSEI"
+).strip()
+
+INTERVAL = os.getenv(
+    "YAHOO_INTERVAL",
+    "1m"
+).strip()
+
+PERIOD = os.getenv(
+    "YAHOO_PERIOD",
+    "1d"
+).strip()
+
+POLL_SECONDS = int(
+    os.getenv("YAHOO_POLL_SECONDS", "60")
+)
+
+
+# ============================================================
+# STEP 3: CONFIGURE LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+logger = logging.getLogger("yahoo_feed")
+
+
+# ============================================================
+# STEP 4: INITIALIZE POSTGRESQL
+# ============================================================
+
+initialize()
+
+logger.info("PostgreSQL initialized.")
+
+
+# ============================================================
+# STEP 5: DOWNLOAD MARKET DATA
+# ============================================================
+
+def download_market_data():
+
+    # Download recent NIFTY candles.
+    data = yf.download(
+        tickers=SYMBOL,
+        period=PERIOD,
+        interval=INTERVAL,
+        auto_adjust=False,
+        progress=False,
+        threads=False
+    )
+
+    # Return an empty DataFrame if no data exists.
+    if data.empty:
+        logger.warning("Yahoo Finance returned no data.")
+        return pd.DataFrame()
+
+    # Flatten columns if Yahoo returns a MultiIndex.
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+
+    # Convert timestamps into UTC.
+    if data.index.tz is None:
+        logger.warning(
+            "Yahoo returned timezone-naive timestamps."
+        )
+        return pd.DataFrame()
+
+    data.index = data.index.tz_convert("UTC")
+
+    # Sort candles by timestamp.
+    data = data.sort_index()
+
+    return data
+
+
+# ============================================================
+# STEP 6: SAVE CANDLES INTO POSTGRESQL
+# ============================================================
+
+def save_candles(data):
+
+    # Stop if no market data was downloaded.
+    if data.empty:
+        return
+
+    # Count successfully processed candles.
+    saved = 0
+
+    # Open database session.
+    with SessionLocal() as db:
+
+        # Process each candle.
+        for timestamp, row in data.iterrows():
+
+            # Convert timestamp to Python datetime.
+            candle_time = timestamp.to_pydatetime()
+
+            # Extract OHLC prices.
+            open_price = float(row["Open"])
+            high_price = float(row["High"])
+            low_price = float(row["Low"])
+            close_price = float(row["Close"])
+
+            # Ignore incomplete or invalid prices.
+            if (
+                not all(
+                    pd.notna(value)
+                    for value in (
+                        open_price,
+                        high_price,
+                        low_price,
+                        close_price
+                    )
+                )
+                or min(
+                    open_price,
+                    high_price,
+                    low_price,
+                    close_price
+                ) <= 0
+            ):
+                continue
+
+            # Find an existing candle.
+            candle = db.scalar(
+                select(Candle).where(
+                    Candle.asset == ASSET,
+                    Candle.start_time == candle_time
+                )
+            )
+
+            # Create a candle if it does not exist.
+            if candle is None:
+
+                candle = Candle(
+                    asset=ASSET,
+                    start_time=candle_time,
+                    open=open_price,
+                    high=high_price,
+                    low=low_price,
+                    close=close_price,
+                    ticks=1
+                )
+
+                db.add(candle)
+
+            else:
+
+                # Update existing candle values.
+                candle.open = open_price
+                candle.high = high_price
+                candle.low = low_price
+                candle.close = close_price
+
+            saved += 1
+
+        # Save all changes.
+        db.commit()
+
+    logger.info(
+        "Processed %s Yahoo Finance candles.",
+        saved
+    )
+
+
+# ============================================================
+# STEP 7: RUN CONTINUOUS MARKET-DATA COLLECTION
+# ============================================================
+
+def main():
+
+    logger.info(
+        "Starting Yahoo Finance feed for %s",
+        SYMBOL
+    )
+
+    logger.info(
+        "Polling interval: %s seconds",
+        POLL_SECONDS
+    )
+
+    try:
+
+        while True:
+
+            try:
+
+                # Download the latest available candles.
+                data = download_market_data()
+
+                # Save candles into PostgreSQL.
+                save_candles(data)
+
+                # Display the latest available price.
+                if not data.empty:
+
+                    latest_price = float(
+                        data["Close"].iloc[-1]
+                    )
+
+                    logger.info(
+                        "%s latest available close: %.2f",
+                        SYMBOL,
+                        latest_price
+                    )
+
+            except Exception:
+
+                # Report errors without stopping the service.
+                logger.exception(
+                    "Yahoo Finance polling failed."
+                )
+
+            # Wait before requesting data again.
+            time.sleep(POLL_SECONDS)
+
+    except KeyboardInterrupt:
+
+        logger.info("Yahoo Finance feed stopped.")
+
+
+# ============================================================
+# STEP 8: START APPLICATION
+# ============================================================
+
+if __name__ == "__main__":
+    main()
+
+
+
+============================
+
+
+
+
+6. Step 5: Update requirements.txt
+
+Open:
+
+nano requirements.txt
+
+Add:
+
+yfinance
+
+Do not remove the existing dependencies yet.
+
+
+
+7. Step 6: Test the Yahoo feed
+
+First, check syntax:
+
+python3 -m py_compile feed.py
+
+Then run:
+
+python3 feed.py
+
+
+
+INFO | PostgreSQL initialized.
+INFO | Starting Yahoo Finance feed for ^NSEI
+INFO | Polling interval: 60 seconds
+INFO | Processed 120 Yahoo Finance candles.
+INFO | ^NSEI latest available close: 25850.00
+
+
+
+
+
+8. Step 7: Verify PostgreSQL
+
+Open another Ubuntu terminal.
+
+Run:
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+
+Execute:
+
+
+
+
+python3 -c "from database import SessionLocal, Candle; from sqlalchemy import select, func; db=SessionLocal(); print('Total candles:',db.scalar(select(func.count()).select_from(Candle))); db.close()"
+
+
+
+
+
+
