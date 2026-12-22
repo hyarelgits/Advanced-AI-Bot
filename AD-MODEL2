@@ -1,0 +1,461 @@
+"""NIFTY / WTI research-only directional ML pipeline.
+
+Reads existing SQLAlchemy Candle rows from database.py, trains four models,
+calibrates probabilities on a separate period, selects a CALL/PUT/WAIT
+threshold on another period, and evaluates once on an untouched test period.
+No orders are placed.  Accuracy is NOT an options win rate.
+"""
+
+import argparse
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import optuna
+from catboost import CatBoostClassifier
+from dotenv import load_dotenv
+from lightgbm import LGBMClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, brier_score_loss, confusion_matrix
+from sklearn.model_selection import TimeSeriesSplit
+from sqlalchemy import select
+from xgboost import XGBClassifier
+from ta.momentum import RSIIndicator, ROCIndicator, StochRSIIndicator, WilliamsRIndicator
+from ta.trend import MACD, ADXIndicator
+from ta.volatility import AverageTrueRange, BollingerBands
+
+load_dotenv(override=True)
+from database import SessionLocal, Candle  # noqa: E402: database may read .env at import
+
+# --------------------------- CONFIGURATION ---------------------------
+HORIZON = 15                       # Predict 15 consecutive 1-minute bars ahead.
+INTERVAL_MINUTES = 1               # Database candles must be one minute apart.
+ATR_MULTIPLIER = 0.5               # Label a meaningful move using current ATR.
+MIN_CANDLES = 2000                 # Execution guard only, NOT sufficient proof.
+MIN_SELECTION_SIGNALS = 20         # Minimum validation observations for threshold.
+THRESHOLDS = (0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+OPTUNA_TRIALS = 30
+MAX_AGE_SECONDS = 300              # Never call stale market data actionable.
+SEED = 42
+MODEL_DIR = Path(__file__).resolve().parent / 'models'
+MODEL_DIR.mkdir(exist_ok=True)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
+log = logging.getLogger('ml')
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+
+def load_candles(asset):
+    """Read actual OHLC rows; reject malformed rows and incomplete last bar."""
+    with SessionLocal() as db:
+        rows = db.scalars(select(Candle).where(Candle.asset == asset).order_by(Candle.start_time)).all()
+        records = [{'time': r.start_time, 'open': float(r.open), 'high': float(r.high),
+                    'low': float(r.low), 'close': float(r.close)} for r in rows]
+    if not records:
+        raise ValueError(f'No PostgreSQL candles found for {asset}')
+    df = pd.DataFrame(records)
+    df['time'] = pd.to_datetime(df['time'], utc=True)
+    df = df.drop_duplicates('time', keep='last').set_index('time').sort_index()
+    cols = ['open', 'high', 'low', 'close']
+    valid = (np.isfinite(df[cols]).all(axis=1) & (df[cols] > 0).all(axis=1)
+             & (df.high >= df[cols].max(axis=1)) & (df.low <= df[cols].min(axis=1)))
+    df = df.loc[valid].copy()
+    # A Yahoo bar timestamp is its opening time; exclude a still-forming bar.
+    now = pd.Timestamp.now(tz='UTC')
+    df = df.loc[df.index + pd.Timedelta(minutes=INTERVAL_MINUTES) <= now].copy()
+    if len(df) < MIN_CANDLES:
+        raise ValueError(f'{asset}: {len(df)} completed candles; minimum {MIN_CANDLES}')
+    # Reject a dataset dominated by another interval (e.g. legacy 15-minute bars).
+    diffs = df.index.to_series().diff().dt.total_seconds().div(60).dropna()
+    if diffs.empty or diffs.mode().iloc[0] != INTERVAL_MINUTES:
+        raise ValueError('Dominant candle interval is not 1 minute; separate old timeframes')
+    log.info('%s: loaded %s completed candles', asset.upper(), len(df))
+    return df
+
+
+def make_features(df):
+    """All predictors use present/past bars only, never future prices."""
+    d = df.copy()
+    c, h, l, o = d.close, d.high, d.low, d.open
+    for n in (1, 3, 5, 10, 20):
+        d[f'return_{n}'] = c.pct_change(n)
+    for n in (9, 21, 50, 200):
+        ema = c.ewm(span=n, adjust=False, min_periods=n).mean()
+        d[f'ema_distance_{n}'] = c / ema - 1
+        d[f'ema_slope_{n}'] = ema.pct_change(3)
+    for n in (7, 14, 21):
+        d[f'rsi_{n}'] = RSIIndicator(c, window=n).rsi()
+    macd = MACD(c)
+    d['macd'] = macd.macd() / c
+    d['macd_signal'] = macd.macd_signal() / c
+    d['macd_histogram'] = macd.macd_diff() / c
+    d['roc_10'] = ROCIndicator(c, window=10).roc()
+    d['stoch_rsi'] = StochRSIIndicator(c, window=14).stochrsi()
+    d['williams_r'] = WilliamsRIndicator(h, l, c, lbp=14).williams_r()
+    atr = AverageTrueRange(h, l, c, window=14).average_true_range()
+    d['atr_pct'] = atr / c
+    adx = ADXIndicator(h, l, c, window=14)
+    d['adx'] = adx.adx()
+    d['adx_positive'] = adx.adx_pos()
+    d['adx_negative'] = adx.adx_neg()
+    bb = BollingerBands(c, window=20)
+    d['bollinger_width'] = bb.bollinger_wband()
+    d['bollinger_position'] = bb.bollinger_pband()
+    span = (h - l).replace(0, np.nan)
+    d['candle_body'] = (c - o) / span
+    d['upper_wick'] = (h - pd.concat([o, c], axis=1).max(axis=1)) / span
+    d['lower_wick'] = (pd.concat([o, c], axis=1).min(axis=1) - l) / span
+    d['candle_range'] = (h - l) / c
+    for n in (5, 10, 20):
+        d[f'volatility_{n}'] = c.pct_change().rolling(n).std()
+    d['volatility_ratio'] = d.volatility_5 / d.volatility_20.replace(0, np.nan)
+    d['trend_20'] = c.pct_change(20)
+    d['trend_50'] = c.pct_change(50)
+    d['range_20'] = (h.rolling(20).max() - l.rolling(20).min()) / c
+    d['regime_trending'] = (d.adx >= 25).astype(int)
+    d['regime_bullish'] = ((d.trend_20 > 0) & (d.adx_positive > d.adx_negative)).astype(int)
+    d['regime_bearish'] = ((d.trend_20 < 0) & (d.adx_negative > d.adx_positive)).astype(int)
+    india = d.index.tz_convert('Asia/Kolkata')
+    minutes = india.hour * 60 + india.minute
+    d['time_sin'] = np.sin(2 * np.pi * minutes / 1440)
+    d['time_cos'] = np.cos(2 * np.pi * minutes / 1440)
+    d['day_of_week'] = india.dayofweek
+    features = [x for x in d.columns if x not in ('open', 'high', 'low', 'close')]
+    d = d.replace([np.inf, -np.inf], np.nan)
+    return d, features
+
+
+def make_labels(d):
+    """Binary labels for meaningful moves; neutral rows remain unlabeled.
+
+    Every labeled horizon must contain exactly 15 consecutive 1-minute bars.
+    """
+    d = d.copy()
+    future_close = d.close.shift(-HORIZON)
+    future_time = pd.Series(d.index, index=d.index).shift(-HORIZON)
+    continuous = (future_time - pd.Series(d.index, index=d.index)) == pd.Timedelta(minutes=HORIZON)
+    # Check EVERY intermediate gap, not just the endpoints.
+    one_minute = d.index.to_series().diff().eq(pd.Timedelta(minutes=1))
+    continuous &= one_minute.rolling(HORIZON, min_periods=HORIZON).sum().shift(-HORIZON).eq(HORIZON)
+    future_return = future_close / d.close - 1
+    limit = d.atr_pct * ATR_MULTIPLIER
+    target = pd.Series(np.nan, index=d.index)
+    target.loc[continuous & (future_return > limit)] = 1
+    target.loc[continuous & (future_return < -limit)] = 0
+    d['target'] = target
+    return d
+
+
+def split_periods(data):
+    """Split BEFORE removing neutral rows; purge overlapping label windows."""
+    n = len(data)
+    a, b = int(n * 0.70), int(n * 0.85)
+    v = data.iloc[a:b]
+    mid = len(v) // 2
+    # Purge HORIZON bars before each new evaluation period.
+    parts = {
+        'train': data.iloc[:max(0, a-HORIZON)],
+        'calibration': v.iloc[:max(0, mid-HORIZON)],
+        'selection': v.iloc[mid:],
+        'test': data.iloc[b:]
+    }
+    parts = {k: x.dropna(subset=['target']).copy() for k, x in parts.items()}
+    for name, frame in parts.items():
+        counts = frame.target.value_counts().sort_index().to_dict()
+        print(f'{name.upper()}: rows={len(frame)} labels={counts}')
+        if len(frame) < 30 or frame.target.nunique() < 2:
+            raise ValueError(f'{name}: insufficient labeled rows or only one class; collect more history')
+    return parts
+
+
+def candidates():
+    """Four independent candidates; do not assume ensembles help."""
+    return {
+        'RandomForest': RandomForestClassifier(n_estimators=300, max_depth=6,
+            min_samples_leaf=5, random_state=SEED, n_jobs=-1),
+        'XGBoost': XGBClassifier(n_estimators=400, max_depth=3, learning_rate=.03,
+            min_child_weight=5, subsample=.8, colsample_bytree=.8,
+            reg_alpha=.5, reg_lambda=5, objective='binary:logistic',
+            eval_metric='logloss', tree_method='hist', random_state=SEED, n_jobs=4),
+        'LightGBM': LGBMClassifier(n_estimators=400, learning_rate=.03, num_leaves=15,
+            max_depth=5, min_child_samples=30, reg_lambda=5,
+            verbosity=-1, random_state=SEED, n_jobs=4),
+        'CatBoost': CatBoostClassifier(iterations=400, depth=4, learning_rate=.03,
+            l2_leaf_reg=5, verbose=False, random_seed=SEED, thread_count=4)
+    }
+
+
+def tune_xgboost(train, features, trials):
+    """Optuna uses only the training period, with chronological CV gaps."""
+    x, y = train[features], train.target.astype(int)
+    cv = TimeSeriesSplit(n_splits=3, gap=HORIZON)
+
+    def objective(trial):
+        params = dict(n_estimators=trial.suggest_int('n_estimators', 150, 600),
+            max_depth=trial.suggest_int('max_depth', 2, 6),
+            learning_rate=trial.suggest_float('learning_rate', .01, .1, log=True),
+            min_child_weight=trial.suggest_int('min_child_weight', 2, 12),
+            subsample=trial.suggest_float('subsample', .6, 1.),
+            colsample_bytree=trial.suggest_float('colsample_bytree', .6, 1.),
+            reg_lambda=trial.suggest_float('reg_lambda', 1., 10.),
+            objective='binary:logistic', eval_metric='logloss', tree_method='hist',
+            random_state=SEED, n_jobs=4)
+        scores = []
+        for ti, vi in cv.split(x):
+            if y.iloc[ti].nunique() < 2 or y.iloc[vi].nunique() < 2:
+                continue
+            # Extra timestamp purge because unlabeled rows were removed.
+            valid_start = x.index[vi[0]]
+            safe = x.index[ti] + pd.Timedelta(minutes=HORIZON) < valid_start
+            ti = ti[safe]
+            if len(ti) < 30 or y.iloc[ti].nunique() < 2:
+                continue
+            model = XGBClassifier(**params)
+            model.fit(x.iloc[ti], y.iloc[ti])
+            scores.append(balanced_accuracy_score(y.iloc[vi], model.predict(x.iloc[vi])))
+        return float(np.mean(scores)) if scores else 0.0
+
+    study = optuna.create_study(direction='maximize', sampler=optuna.samplers.TPESampler(seed=SEED))
+    study.optimize(objective, n_trials=trials)
+    log.info('Optuna training-only CV best balanced accuracy: %.3f', study.best_value)
+    return XGBClassifier(**study.best_params, objective='binary:logistic',
+        eval_metric='logloss', tree_method='hist', random_state=SEED, n_jobs=4)
+
+
+def raw_up(model, x):
+    """Return P(UP) by class label, not assumed column position."""
+    classes = list(model.classes_)
+    return model.predict_proba(x)[:, classes.index(1)]
+
+
+def logit(p):
+    p = np.clip(np.asarray(p), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p)).reshape(-1, 1)
+
+
+def calibrate(model, frame, features):
+    """Fit sigmoid calibration on held-out calibration observations only."""
+    cal = LogisticRegression(random_state=SEED)
+    cal.fit(logit(raw_up(model, frame[features])), frame.target.astype(int))
+    return cal
+
+
+def calibrated_up(model, cal, x):
+    classes = list(cal.classes_)
+    return cal.predict_proba(logit(raw_up(model, x)))[:, classes.index(1)]
+
+
+def signal_metrics(prob, y, threshold):
+    """Report both precision on selected labels and how often we abstain."""
+    prob = np.asarray(prob)
+    actual = np.asarray(y, dtype=int)
+    call = prob >= threshold
+    put = prob <= 1 - threshold
+    selected = call | put
+    count = int(selected.sum())
+    return dict(signals=count, calls=int(call.sum()), puts=int(put.sum()),
+        coverage=count / len(prob),
+        accuracy=float(accuracy_score(actual[selected], (prob[selected] >= .5).astype(int)))
+        if count else None)
+
+
+def choose_threshold(prob, y):
+    """Use selection period only; never optimize on final test."""
+    eligible = []
+    for t in THRESHOLDS:
+        metrics = signal_metrics(prob, y, t)
+        if metrics['signals'] >= MIN_SELECTION_SIGNALS:
+            eligible.append((t, metrics))
+    return max(eligible, key=lambda item: (item[1]['accuracy'], item[1]['signals'])) if eligible else (None, None)
+
+
+def evaluate(result, test, features):
+    """Final untouched test: raw/calibrated bias, baseline, and coverage."""
+    model, cal, threshold = result['model'], result['calibrator'], result['threshold']
+    x, y = test[features], test.target.astype(int)
+    raw = raw_up(model, x)
+    prob = calibrated_up(model, cal, x)
+    rp, cp = (raw >= .5).astype(int), (prob >= .5).astype(int)
+    signals = signal_metrics(prob, y, threshold)
+    print('\n========== FINAL UNSEEN TEST ==========')
+    print('Test rows:', len(y), '| Actual PUT/CALL:', y.value_counts().sort_index().to_dict())
+    print('Raw PUT/CALL counts:', dict(zip((0, 1), np.bincount(rp, minlength=2))))
+    print('Calibrated PUT/CALL counts:', dict(zip((0, 1), np.bincount(cp, minlength=2))))
+    print('Raw probability min/max/mean:', np.round([raw.min(), raw.max(), raw.mean()], 4))
+    print('Calibrated probability min/max/mean:', np.round([prob.min(), prob.max(), prob.mean()], 4))
+    print('Raw accuracy:', round(accuracy_score(y, rp) * 100, 2), '%')
+    print('Calibrated accuracy:', round(accuracy_score(y, cp) * 100, 2), '%')
+    print('Balanced accuracy:', round(balanced_accuracy_score(y, cp) * 100, 2), '%')
+    print('Majority baseline:', round(y.value_counts(normalize=True).max() * 100, 2), '%')
+    print('Brier score:', round(brier_score_loss(y, prob), 4))
+    print('Threshold:', threshold, '| Selected signals:', signals['signals'])
+    print('CALL:', signals['calls'], 'PUT:', signals['puts'],
+          '| Coverage:', round(signals['coverage'] * 100, 2), '%')
+    print('Selected accuracy:', 'N/A' if signals['accuracy'] is None else
+          f"{signals['accuracy'] * 100:.2f}%")
+    print('Raw confusion matrix [PUT,CALL]:\n', confusion_matrix(y, rp, labels=[0, 1]))
+    print('Calibrated confusion matrix [PUT,CALL]:\n', confusion_matrix(y, cp, labels=[0, 1]))
+    print('=======================================\n')
+    return dict(raw_accuracy=float(accuracy_score(y, rp)),
+        calibrated_accuracy=float(accuracy_score(y, cp)),
+        balanced_accuracy=float(balanced_accuracy_score(y, cp)),
+        majority_baseline=float(y.value_counts(normalize=True).max()),
+        selected_accuracy=signals['accuracy'], selected_signals=signals['signals'],
+        signal_coverage=signals['coverage'])
+
+
+def trend_and_levels(latest, direction):
+    """Explain the present trend and calculate UNDERLYING-price research levels.
+
+    These are not option-premium targets.  ATR measures recent price range;
+    the multipliers are illustrative and must be backtested separately.
+    """
+    row = latest.iloc[-1]
+    price = float(row['close'])
+    atr_pct = float(row['atr_pct'])
+    adx = float(row['adx'])
+    up = float(row['adx_positive'])
+    down = float(row['adx_negative'])
+    slope = float(row['trend_20'])
+
+    # Require both ADX trend strength and directional confirmation.
+    if adx < 25 or abs(slope) < 1e-8:
+        trend = 'SIDEWAYS / WEAK TREND'
+    elif slope > 0 and up > down:
+        trend = 'BULLISH'
+    elif slope < 0 and down > up:
+        trend = 'BEARISH'
+    else:
+        trend = 'MIXED / UNCLEAR'
+
+    atr_points = atr_pct * price
+    # No target/SL if volatility is invalid or the model says WAIT.
+    if not np.isfinite(atr_points) or atr_points <= 0 or direction == 'WAIT':
+        return trend, None
+    # Reject a CALL that contradicts bearish trend, and vice versa.
+    if (direction == 'CALL' and trend != 'BULLISH') or (direction == 'PUT' and trend != 'BEARISH'):
+        return trend, None
+
+    # Entry is the latest UNDERLYING close as a reference, NOT an executable quote.
+    entry = price
+    sign = 1 if direction == 'CALL' else -1
+    stop = entry - sign * atr_points
+    target1 = entry + sign * 1.5 * atr_points
+    target2 = entry + sign * 3.0 * atr_points
+    # Gross reward-to-risk before spread, fees, slippage, and option Greeks.
+    return trend, dict(entry=entry, stop=stop, target1=target1,
+                       target2=target2, atr=atr_points, rr1=1.5, rr2=3.0)
+
+
+def latest_signal(data, features, result, asset):
+    """Print trend, probabilities, and conditional ATR levels for research.
+
+    Fail closed: stale candles, poor out-of-sample performance, low confidence,
+    and trend conflicts all produce WAIT with no actionable price levels.
+    """
+    d, _ = make_features(data)
+    d = d.dropna(subset=features)
+    if d.empty:
+        print('Signal: WAIT | No valid features')
+        return
+    latest = d.iloc[[-1]]
+    candle_end = latest.index[-1] + pd.Timedelta(minutes=INTERVAL_MINUTES)
+    age = (pd.Timestamp.now(tz='UTC') - candle_end).total_seconds()
+    print(f'\n========== {asset.upper()} MARKET SIGNAL ==========')
+    print('Candle UTC:', latest.index[-1], '| Underlying close:', round(float(latest.close.iloc[0]), 2))
+    trend, _ = trend_and_levels(latest, 'WAIT')
+    print('Market trend:', trend)
+    if age < 0 or age > MAX_AGE_SECONDS:
+        print('Signal: WAIT | Stale or incomplete market data')
+        print('Entry / Target 1 / Target 2 / Stop-loss: NOT ISSUED')
+        return
+    metrics = result['test_metrics']
+    if metrics['calibrated_accuracy'] <= metrics['majority_baseline']:
+        print('Signal: WAIT | Model did not beat test majority baseline')
+        print('Entry / Target 1 / Target 2 / Stop-loss: NOT ISSUED')
+        return
+    p = float(calibrated_up(result['model'], result['calibrator'], latest[features])[0])
+    threshold = result['threshold']
+    proposed = 'CALL' if p >= threshold else ('PUT' if p <= 1-threshold else 'WAIT')
+    trend, levels = trend_and_levels(latest, proposed)
+    decision = proposed if levels is not None else 'WAIT'
+    print(f'CALL probability: {p:.2%} | PUT probability: {1-p:.2%}')
+    print('Confidence threshold:', threshold)
+    print('Prediction:', proposed, '| Final research signal:', decision)
+    if levels is None:
+        print('Entry / Target 1 / Target 2 / Stop-loss: NOT ISSUED')
+        print('Reason: weak/conflicting trend or insufficient confidence')
+    else:
+        print('Underlying reference entry:', round(levels['entry'], 2))
+        print('Underlying Target 1:', round(levels['target1'], 2))
+        print('Underlying Target 2:', round(levels['target2'], 2))
+        print('Underlying Stop-loss:', round(levels['stop'], 2))
+        print('ATR (price points):', round(levels['atr'], 2))
+        print('Illustrative gross risk/reward: T1 1:1.5 | T2 1:3')
+    print('No option strike, premium, expiry or trade execution is determined.')
+    print('Research only. Validate levels and performance before trading.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Research-only NIFTY/WTI ML training')
+    parser.add_argument('--asset', choices=['nifty', 'wti'], required=True)
+    parser.add_argument('--trials', type=int, default=OPTUNA_TRIALS)
+    args = parser.parse_args()
+    if not 1 <= args.trials <= 200:
+        parser.error('--trials must be between 1 and 200')
+    market = load_candles(args.asset)
+    engineered, features = make_features(market)
+    labeled = make_labels(engineered).dropna(subset=features)
+    parts = split_periods(labeled)
+    train, cal, selection, test = (parts[k] for k in ('train', 'calibration', 'selection', 'test'))
+    models = candidates()
+    models['XGBoost'] = tune_xgboost(train, features, args.trials)
+    eligible = {}
+    for name, model in models.items():
+        log.info('Training %s', name)
+        model.fit(train[features], train.target.astype(int))
+        calibrator = calibrate(model, cal, features)
+        prob = calibrated_up(model, calibrator, selection[features])
+        threshold, scores = choose_threshold(prob, selection.target)
+        log.info('%s selection accuracy %.2f%% | threshold %s | selected %s',
+                 name, accuracy_score(selection.target, prob >= .5)*100,
+                 threshold, scores['signals'] if scores else 0)
+        if threshold is not None:
+            eligible[name] = dict(model=model, calibrator=calibrator,
+                                  threshold=threshold, selection=scores)
+    if not eligible:
+        raise ValueError('No eligible threshold: insufficient selected validation signals; collect more history')
+    best_name = max(eligible, key=lambda name: (
+        eligible[name]['selection']['accuracy'], eligible[name]['selection']['signals']))
+    best = eligible[best_name]
+    log.info('Selected %s using validation ONLY', best_name)
+    best['test_metrics'] = evaluate(best, test, features)
+    # Keep model artifact for research, even if it fails the trading safety gate.
+    output = MODEL_DIR / f'{args.asset}_advanced_model.joblib'
+    joblib.dump(dict(asset=args.asset, model=best['model'], calibrator=best['calibrator'],
+                     features=features, threshold=best['threshold'], model_name=best_name,
+                     horizon=HORIZON, candle_minutes=INTERVAL_MINUTES,
+                     test_metrics=best['test_metrics'], trained_at=datetime.now(timezone.utc).isoformat()), output)
+    log.info('Saved research model: %s', output)
+    latest_signal(market, features, best, args.asset)
+
+
+if __name__ == '__main__':
+    main()
+
+
+==============
+
+Check syntax:
+
+python3 -m py_compile ml.py
+Train NIFTY:
+python3 ml.py --asset nifty
+Train WTI:
+python3 ml.py --asset wti
+
+
+
