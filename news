@@ -8,3 +8,60 @@ python3 -c "from database import SessionLocal,NewsSnapshot; from sqlalchemy impo
 Expected format
 NIFTY news: 10
 WTI news: 8
+===================
+
+
+Step 1: Install news-processing libraries
+Your existing news script uses:
+
+requests
+feedparser
+vaderSentiment
+In your Ubuntu terminal, run:
+
+
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+ 
+python3 -m pip install requests feedparser vaderSentiment
+
+
+Step 2: Test the existing news collector
+
+Your filename is news, without .py.
+
+First, check its command-line interface:
+
+
+python3 -c "import ast; p=ast.parse(open('news').read()); print([n.name for n in p.body if isinstance(n,ast.FunctionDef)])"
+
+def update_news(asset):
+
+Step 3: Run the news collector
+
+Since your existing script defines update_news(asset), we can execute it without renaming the file.
+
+Run this command:
+
+python3 -c "import runpy; m=runpy.run_path('news'); print('NIFTY:',m['update_news']('nifty')); print('WTI:',m['update_news']('wti'))"
+
+
+Step 4: Verify PostgreSQL
+
+After the collector finishes, run:
+
+
+python3 -c "from database import SessionLocal,NewsSnapshot; from sqlalchemy import select,func; db=SessionLocal(); print('NIFTY news:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='nifty'))); print('WTI news:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='wti'))); db.close()"
+
+
+
+Expected result
+
+If both news requests and database writes succeed:
+
+NIFTY news: 1
+WTI news: 1
+
+
+
