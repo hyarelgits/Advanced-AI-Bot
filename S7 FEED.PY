@@ -36,6 +36,15 @@ pgrep -af "python.*feed.py"
 python3 -c "import inspect; from dhanhq import MarketFeed; print(inspect.getsource(MarketFeed.subscribe_instruments))"
 
 
+
+===============
+
+
+
+cd ~/Advanced-AI-Bot/backend
+find predict -maxdepth 3 -type f -name "*.py"
+
+
 ==================
 
 
