@@ -1,0 +1,1213 @@
+# ============================================================
+# STEP 15: FINAL TEST WITH PROBABILITY DIAGNOSTICS
+# ============================================================
+
+def evaluate_test(result, test, features):
+
+    # Get the trained model.
+    model = result["model"]
+
+    # Get the fitted probability calibrator.
+    calibrator = result["calibrator"]
+
+    # Get the confidence threshold selected on validation data.
+    threshold = result["threshold"]
+
+    # Prepare unseen test features.
+    X_test = test[features]
+
+    # Prepare actual test labels.
+    y_test = test["target"].astype(int)
+
+    # --------------------------------------------------------
+    # RAW MODEL PROBABILITIES
+    # --------------------------------------------------------
+
+    # Obtain probabilities directly from the ML model.
+    raw_probabilities = model.predict_proba(
+        X_test
+    )[:, 1]
+
+    # --------------------------------------------------------
+    # CALIBRATED PROBABILITIES
+    # --------------------------------------------------------
+
+    # Obtain probabilities after calibration.
+    probabilities = calibrated_probabilities(
+        model,
+        calibrator,
+        X_test
+    )
+
+    # --------------------------------------------------------
+    # RAW AND CALIBRATED PREDICTIONS
+    # --------------------------------------------------------
+
+    # Convert raw probabilities into UP/DOWN predictions.
+    raw_predictions = (
+        raw_probabilities >= 0.5
+    ).astype(int)
+
+    # Convert calibrated probabilities into predictions.
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    # --------------------------------------------------------
+    # CLASS DISTRIBUTION
+    # --------------------------------------------------------
+
+    actual_call = int(
+        (y_test == 1).sum()
+    )
+
+    actual_put = int(
+        (y_test == 0).sum()
+    )
+
+    raw_call = int(
+        (raw_predictions == 1).sum()
+    )
+
+    raw_put = int(
+        (raw_predictions == 0).sum()
+    )
+
+    calibrated_call = int(
+        (predictions == 1).sum()
+    )
+
+    calibrated_put = int(
+        (predictions == 0).sum()
+    )
+
+    # --------------------------------------------------------
+    # DISPLAY PROBABILITY DIAGNOSTICS
+    # --------------------------------------------------------
+
+    print("\n========== PROBABILITY DIAGNOSTICS ==========")
+
+    print("Total test samples:", len(y_test))
+
+    print("\nActual market direction:")
+
+    print("Actual CALL examples:", actual_call)
+
+    print("Actual PUT examples:", actual_put)
+
+    print("\nRaw model predictions:")
+
+    print("Raw CALL predictions:", raw_call)
+
+    print("Raw PUT predictions:", raw_put)
+
+    print("\nCalibrated predictions:")
+
+    print("Calibrated CALL predictions:", calibrated_call)
+
+    print("Calibrated PUT predictions:", calibrated_put)
+
+    print("\nRaw probability statistics:")
+
+    print(
+        "Minimum:",
+        round(float(raw_probabilities.min()), 4)
+    )
+
+    print(
+        "Maximum:",
+        round(float(raw_probabilities.max()), 4)
+    )
+
+    print(
+        "Mean:",
+        round(float(raw_probabilities.mean()), 4)
+    )
+
+    print("\nCalibrated probability statistics:")
+
+    print(
+        "Minimum:",
+        round(float(probabilities.min()), 4)
+    )
+
+    print(
+        "Maximum:",
+        round(float(probabilities.max()), 4)
+    )
+
+    print(
+        "Mean:",
+        round(float(probabilities.mean()), 4)
+    )
+
+    print("=============================================")
+
+    # --------------------------------------------------------
+    # CALCULATE ACCURACY
+    # --------------------------------------------------------
+
+    raw_accuracy = accuracy_score(
+        y_test,
+        raw_predictions
+    )
+
+    calibrated_accuracy = accuracy_score(
+        y_test,
+        predictions
+    )
+
+    balanced = balanced_accuracy_score(
+        y_test,
+        predictions
+    )
+
+    majority = y_test.value_counts(
+        normalize=True
+    ).max()
+
+    brier = brier_score_loss(
+        y_test,
+        probabilities
+    )
+
+    # --------------------------------------------------------
+    # EVALUATE SELECTED CALL / PUT SIGNALS
+    # --------------------------------------------------------
+
+    signals = evaluate_signals(
+        probabilities,
+        y_test,
+        threshold
+    )
+
+    # --------------------------------------------------------
+    # DISPLAY FINAL TEST RESULTS
+    # --------------------------------------------------------
+
+    print("\n========== FINAL MODEL TEST ==========")
+
+    print("Test samples:", len(y_test))
+
+    print(
+        "Raw model accuracy:",
+        round(raw_accuracy * 100, 2),
+        "%"
+    )
+
+    print(
+        "Calibrated accuracy:",
+        round(calibrated_accuracy * 100, 2),
+        "%"
+    )
+
+    print(
+        "Balanced accuracy:",
+        round(balanced * 100, 2),
+        "%"
+    )
+
+    print(
+        "Majority baseline:",
+        round(majority * 100, 2),
+        "%"
+    )
+
+    print(
+        "Brier score:",
+        round(brier, 4)
+    )
+
+    print(
+        "Confidence threshold:",
+        threshold
+    )
+
+    print(
+        "Selected signals:",
+        signals["signals"]
+    )
+
+    print(
+        "CALL signals:",
+        signals["calls"]
+    )
+
+    print(
+        "PUT signals:",
+        signals["puts"]
+    )
+
+    print(
+        "Signal coverage:",
+        round(signals["coverage"] * 100, 2),
+        "%"
+    )
+
+    if signals["accuracy"] is not None:
+
+        print(
+            "Selected signal accuracy:",
+            round(
+                signals["accuracy"] * 100,
+                2
+            ),
+            "%"
+        )
+
+    else:
+
+        print("Selected signal accuracy: N/A")
+
+    # --------------------------------------------------------
+    # CLASSIFICATION REPORT
+    # --------------------------------------------------------
+
+    print("\nClassification report:")
+
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            zero_division=0
+        )
+    )
+
+    # --------------------------------------------------------
+    # CONFUSION MATRICES
+    # --------------------------------------------------------
+
+    print("\nRaw confusion matrix:")
+
+    print(
+        confusion_matrix(
+            y_test,
+            raw_predictions,
+            labels=[0, 1]
+        )
+    )
+
+    print("\nCalibrated confusion matrix:")
+
+    print(
+        confusion_matrix(
+            y_test,
+            predictions,
+            labels=[0, 1]
+        )
+    )
+
+    print("======================================")
+
+    # --------------------------------------------------------
+    # RETURN METRICS FOR MODEL SAVING
+    # --------------------------------------------------------
+
+    return {
+        "raw_accuracy": float(raw_accuracy),
+        "directional_accuracy": float(calibrated_accuracy),
+        "balanced_accuracy": float(balanced),
+        "majority_baseline": float(majority),
+        "brier_score": float(brier),
+        "selected_signal_accuracy": signals["accuracy"],
+        "selected_signals": signals["signals"],
+        "signal_coverage": signals["coverage"]
+    }
+
+
+    # Display class distributions for every dataset.
+
+print("\n========== CLASS DISTRIBUTION ==========")
+
+for name, frame in [
+    ("TRAINING", train),
+    ("CALIBRATION", calibration),
+    ("SELECTION", selection),
+    ("TEST", test)
+]:
+
+    print(f"\n{name}:")
+
+    print(
+        frame["target"]
+        .value_counts()
+        .sort_index()
+    )
+
+print("========================================")
+
+============
+
+
+Upgrade
+
+
+image.png
+Hyarel, your screenshot shows that your advanced WTI model is training successfully, but accuracy is still low.
+
+What your output means
+
+
+Best is trial 0 with value: 0.531088763491259
+This means:
+
+Best Optuna cross-validation balanced accuracy so far = 53.11%.
+
+Item	Current result
+Market	WTI Crude Oil
+Algorithm	XGBoost
+Optimization	Optuna
+Trials completed	At least 12
+Best validation score	53.11%
+Your target	75–85%
+Final test accuracy	Not yet available
+Why is accuracy still low?
+Possible reasons:
+
+Market noise: One-minute WTI price movements are difficult to predict.
+Limited historical data: Your dataset may not cover enough market conditions.
+Prediction horizon: The current 15-minute horizon may not be optimal.
+Features: RSI, MACD and other indicators may not contain enough predictive information.
+Data quality: Yahoo Finance futures data may contain gaps or rollover effects.
+These are hypotheses, not confirmed causes.
+
+What should you do now?
+Step 1: Let all 30 Optuna trials finish.
+
+Step 2: Wait for:
+
+
+
+========== FINAL MODEL TEST ==========
+Step 3: Check:
+
+
+
+Directional accuracy:
+Balanced accuracy:
+Majority baseline:
+Selected signal accuracy:
+Selected signals:
+Signal coverage:
+My technical recommendation
+Do not add more AI libraries yet. Your model already has Random Forest, XGBoost, LightGBM, CatBoost and Optuna.
+
+The next improvement should focus on:
+
+More historical WTI data.
+Correct futures contract handling.
+Better prediction labels.
+Market-regime filtering.
+Walk-forward backtesting.
+Validated CALL/PUT/WAIT thresholds.
+Bottom line: Your current best Optuna score is approximately 53.11%, not 75–85%. We need the final unseen test report before deciding which changes actually improve accuracy.
+
+
+
+
+
+
+image.png
+Hyarel, your results reveal a serious problem with the WTI model. We now have enough evidence to identify what needs fixing.
+
+1. Your actual WTI model results
+Metric	Result	Assessment
+Test samples	511	Evaluation completed
+Overall accuracy	43.64%	Poor
+Selected-signal accuracy	52.94%	Weak
+Signal coverage	3.33%	Very low
+Selected signals	17	Too few
+Target accuracy	75–85%	Not achieved
+Most important finding
+Your confusion matrix is:
+
+
+
+[[223   0]
+ [288   0]]
+This means:
+
+223 downward examples were predicted correctly.
+288 upward examples were predicted incorrectly.
+The model predicted DOWN for every test example.
+It did not predict UP even once.
+This is called single-class prediction collapse.
+
+Your model is not learning useful directional distinctions on this test period.
+
+2. Why did this happen?
+Possible causes include:
+
+Class imbalance: Training data may contain unequal numbers of CALL and PUT examples.
+Weak features: Indicators may not distinguish future direction reliably.
+Probability calibration: Calibration may have compressed probabilities toward one class.
+Market-regime changes: The test period may differ from training.
+Label design: ATR-based thresholds may exclude many neutral observations.
+Data problems: Yahoo Finance WTI futures candles may contain gaps or discontinuities.
+We should test these possibilities rather than assume one is responsible.
+
+3. What I recommend changing
+Change 1: Inspect class balance
+Add this inside main() after splitting the data:
+
+
+
+print("\nTRAINING CLASS DISTRIBUTION")
+print(train["target"].value_counts())
+ 
+print("\nCALIBRATION CLASS DISTRIBUTION")
+print(calibration["target"].value_counts())
+ 
+print("\nSELECTION CLASS DISTRIBUTION")
+print(selection["target"].value_counts())
+ 
+print("\nTEST CLASS DISTRIBUTION")
+print(test["target"].value_counts())
+This will tell us whether the problem begins with imbalanced labels.
+
+Change 2: Compare raw and calibrated predictions
+Inside evaluate_test(), before calculating the final predictions, add:
+
+
+
+raw_probabilities = model.predict_proba(
+    X_test
+)[:, 1]
+ 
+print(
+    "Raw probability range:",
+    raw_probabilities.min(),
+    raw_probabilities.max()
+)
+ 
+print(
+    "Calibrated probability range:",
+    probabilities.min(),
+    probabilities.max()
+)
+ 
+print(
+    "Raw UP predictions:",
+    int((raw_probabilities >= 0.5).sum())
+)
+ 
+print(
+    "Calibrated UP predictions:",
+    int((probabilities >= 0.5).sum())
+)
+If the raw model predicts both directions but calibration predicts only DOWN, calibration is contributing to the collapse.
+
+Change 3: Add class weighting
+For XGBoost, calculate class imbalance using the training data:
+
+
+
+negative_count = int((y_train == 0).sum())
+positive_count = int((y_train == 1).sum())
+ 
+scale_pos_weight = (
+    negative_count / positive_count
+    if positive_count > 0
+    else 1.0
+)
+Then pass:
+
+
+
+scale_pos_weight=scale_pos_weight
+to XGBClassifier.
+
+Important: Class weighting is an experiment, not a guaranteed fix. It should be evaluated on unseen data and compared with an unweighted model.
+
+Change 4: Fix signal selection
+Your model currently reports:
+
+
+
+Selected signal accuracy: 52.94%
+Signal coverage: 3.33%
+That is only 17 selected signals.
+
+I recommend requiring a larger minimum sample before treating selected-signal accuracy as meaningful.
+
+For example:
+
+
+
+MIN_VALIDATION_SIGNALS = 50
+But this will require more historical data and may cause model selection to fail until sufficient signals are available.
+
+4. What should we do with the saved model?
+Your terminal shows:
+
+
+
+Saved model: models/wti_advanced_model.joblib
+The file was saved successfully.
+
+Do not use this model for live CALL/PUT trading.
+
+It has not demonstrated useful predictive performance.
+
+The final signal was:
+
+
+
+Signal: WAIT
+Reason: Market data is stale or incomplete.
+That is appropriate because the latest market data failed the freshness check.
+
+5. My technical conclusion
+Hyarel, adding advanced libraries did not improve your WTI prediction accuracy.
+
+Your results show:
+
+Overall accuracy: approximately 44%
+Selected-signal accuracy: approximately 53%
+All test predictions classified as DOWN
+The next priority is not another library.
+
+It is to determine whether the problem comes from the labels, raw model predictions, calibration, or the underlying data.
+
+Your next step
+Add Change 1 and Change 2 above, then rerun:
+
+
+
+python3 ml.py --asset wti
+Share the class distributions and raw-versus-calibrated probability ranges.
+
+That will tell us which part of the model is failing, so we can make a targeted correction rather than guessing.You've used your daily chat limit. Please try again tomorrow.
+
+
+
+
+
+
+image.png
+Hyarel, your screenshot shows that NIFTY model training stopped because there isn't enough historical data.
+
+Your current result
+
+
+ValueError: nifty: Only 1559 completed candles.
+At least 2000 required for initial training.
+Item	Value
+Available NIFTY candles	1,559
+Minimum required	2,000
+Additional candles needed	441
+Model training	Not started
+Your ml.py is working correctly up to the data-validation stage.
+
+Step 1: Download more NIFTY historical data
+Open your .env file:
+
+
+
+nano .env
+Check these settings:
+
+
+
+env isn’t fully supported. Syntax highlighting is based on Shell.
+
+NIFTY_ASSET=nifty
+NIFTY_SYMBOL=^NSEI
+ 
+WTI_ASSET=wti
+WTI_SYMBOL=CL=F
+ 
+YAHOO_INTERVAL=1m
+YAHOO_PERIOD=5d
+YAHOO_POLL_SECONDS=60
+For more available intraday history, you can try:
+
+
+
+env isn’t fully supported. Syntax highlighting is based on Shell.
+
+YAHOO_PERIOD=7d
+Yahoo Finance may limit how much 1-minute historical data it provides.
+
+Step 2: Run your data collector
+
+
+python3 feed.py
+Let it complete one collection cycle for NIFTY and WTI.
+
+Then stop using Ctrl + C.
+
+Step 3: Check NIFTY candle count
+
+
+python3 -c "from database import SessionLocal,Candle; from sqlalchemy import select,func; db=SessionLocal(); print('NIFTY candles:',db.scalar(select(func.count()).select_from(Candle).where(Candle.asset=='nifty'))); db.close()"
+Step 4: Train the NIFTY model
+Once the database contains more than 2,000 candles:
+
+
+
+python3 ml.py --asset nifty
+Important
+Increasing the dataset to 2,000 candles will allow the script to proceed, but it will not guarantee better accuracy.
+
+Your WTI model previously achieved only approximately 44% overall accuracy, so we should evaluate the NIFTY results independently.
+
+Next action: Increase YAHOO_PERIOD to 7d, collect more candles, and check the new NIFTY count.You've used your daily chat limit. Please try again tomorrow.
+
+
+
+
+
+
+image.png
+Hyarel, your latest NIFTY results show a serious prediction problem. The advanced model is performing worse than your original Random Forest.
+
+1. Your actual NIFTY results
+Metric	Result
+Test samples	260
+Correct predictions	75
+Test accuracy	28.85%
+Selected-signal accuracy	23.13%
+Target accuracy	75–85%
+Model saved	✅
+Current signal	CALL
+Reported CALL probability	67.05%
+2. What is going wrong?
+Your confusion matrix is:
+
+
+
+[[ 12 159]
+ [ 26  63]]
+This means:
+
+171 actual DOWN examples.
+89 actual UP examples.
+159 DOWN examples incorrectly predicted as UP.
+63 UP examples correctly predicted as UP.
+The model is heavily biased toward predicting CALL.
+
+It predicted CALL 222 times out of 260 test examples.
+
+That is approximately 85.4% of all predictions.
+
+3. Why is this concerning?
+Your original NIFTY Random Forest achieved:
+
+55.56% test accuracy.
+
+Your advanced model achieved:
+
+28.85% test accuracy.
+
+That is a decline of approximately 26.71 percentage points.
+
+Adding XGBoost, LightGBM, CatBoost and Optuna has not improved the model.
+
+4. Should you trust the CALL signal?
+Your output shows:
+
+
+
+NIFTY PRICE: 25452.25
+ 
+CALL probability: 67.05%
+ 
+PUT probability: 32.95%
+ 
+Signal: CALL
+My recommendation: Do not trade this CALL signal.
+
+The model's unseen test performance is poor, and the reported 67.05% probability is not reliable evidence of a profitable trade.
+
+5. What needs to change?
+I recommend correcting these areas before adding any more libraries:
+
+Prediction labels: Investigate whether the ATR-based target definition is producing biased classes.
+Probability calibration: Compare raw and calibrated predictions.
+Training distribution: Check whether UP/DOWN class frequencies change over time.
+Feature engineering: Remove noisy or redundant features.
+Data quality: Verify candle intervals, market-session gaps, and completed candles.
+Model selection: Compare against a simple majority-class baseline on the same test period.
+Backtesting: Use walk-forward validation with realistic costs.
+6. The next practical step
+Let's diagnose whether calibration is causing the bias.
+
+In ml.py, find:
+
+
+
+def evaluate_test(
+    result,
+    test,
+    features
+):
+Immediately after:
+
+
+
+probabilities = calibrated_probabilities(
+    model,
+    calibrator,
+    X_test
+)
+Add:
+
+
+
+# Compare raw and calibrated probabilities.
+raw_probabilities = model.predict_proba(X_test)[:, 1]
+ 
+print("\n========== PROBABILITY DIAGNOSTICS ==========")
+ 
+print("Raw probability minimum:", raw_probabilities.min())
+print("Raw probability maximum:", raw_probabilities.max())
+ 
+print("Calibrated probability minimum:", probabilities.min())
+print("Calibrated probability maximum:", probabilities.max())
+ 
+print("Raw CALL predictions:", int((raw_probabilities >= 0.5).sum()))
+print("Calibrated CALL predictions:", int((probabilities >= 0.5).sum()))
+ 
+print("Actual CALL examples:", int((y_test == 1).sum()))
+print("Actual PUT examples:", int((y_test == 0).sum()))
+ 
+print("=============================================")
+Then run:
+
+
+
+python3 ml.py --asset nifty
+My conclusion
+Your current NIFTY model is not ready for trading.
+
+The original model achieved 55.56%, while the advanced version achieved only 28.85%.
+
+We should now diagnose and correct the prediction bias, not add more algorithms.
+
+The immediate goal should be to outperform the majority-class baseline consistently on unseen data. Only after that should we pursue 75–85% selected-signal accuracy.
+
+
+
+
+
+
+show to me ml.py with new changes
+Hyarel, your latest NIFTY results show that the advanced model is heavily biased toward CALL predictions. The next change should help us determine whether the problem comes from the model itself, probability calibration, or class imbalance.
+
+Rather than adding more libraries, we'll update the existing ml.py with diagnostics.
+
+Step 1: Back up your current file
+Run:
+
+
+
+cd ~/Advanced-AI-Bot/backend
+cp ml.py ml_before_diagnostics.py
+Step 2: Open ml.py
+
+
+nano ml.py
+Find the function:
+
+
+
+def evaluate_test(
+    result,
+    test,
+    features
+):
+ 
+Replace that entire function with the following:
+
+
+
+# ============================================================
+# STEP 15: FINAL TEST WITH PROBABILITY DIAGNOSTICS
+# ============================================================
+ 
+def evaluate_test(result, test, features):
+ 
+    # Get the trained model.
+    model = result["model"]
+ 
+    # Get the fitted probability calibrator.
+    calibrator = result["calibrator"]
+ 
+    # Get the confidence threshold selected on validation data.
+    threshold = result["threshold"]
+ 
+    # Prepare unseen test features.
+    X_test = test[features]
+ 
+    # Prepare actual test labels.
+    y_test = test["target"].astype(int)
+ 
+    # --------------------------------------------------------
+    # RAW MODEL PROBABILITIES
+    # --------------------------------------------------------
+ 
+    # Obtain probabilities directly from the ML model.
+    raw_probabilities = model.predict_proba(
+        X_test
+    )[:, 1]
+ 
+    # --------------------------------------------------------
+    # CALIBRATED PROBABILITIES
+    # --------------------------------------------------------
+ 
+    # Obtain probabilities after calibration.
+    probabilities = calibrated_probabilities(
+        model,
+        calibrator,
+        X_test
+    )
+ 
+    # --------------------------------------------------------
+    # RAW AND CALIBRATED PREDICTIONS
+    # --------------------------------------------------------
+ 
+    # Convert raw probabilities into UP/DOWN predictions.
+    raw_predictions = (
+        raw_probabilities >= 0.5
+    ).astype(int)
+ 
+    # Convert calibrated probabilities into predictions.
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+ 
+    # --------------------------------------------------------
+    # CLASS DISTRIBUTION
+    # --------------------------------------------------------
+ 
+    actual_call = int(
+        (y_test == 1).sum()
+    )
+ 
+    actual_put = int(
+        (y_test == 0).sum()
+    )
+ 
+    raw_call = int(
+        (raw_predictions == 1).sum()
+    )
+ 
+    raw_put = int(
+        (raw_predictions == 0).sum()
+    )
+ 
+    calibrated_call = int(
+        (predictions == 1).sum()
+    )
+ 
+    calibrated_put = int(
+        (predictions == 0).sum()
+    )
+ 
+    # --------------------------------------------------------
+    # DISPLAY PROBABILITY DIAGNOSTICS
+    # --------------------------------------------------------
+ 
+    print("\n========== PROBABILITY DIAGNOSTICS ==========")
+ 
+    print("Total test samples:", len(y_test))
+ 
+    print("\nActual market direction:")
+ 
+    print("Actual CALL examples:", actual_call)
+ 
+    print("Actual PUT examples:", actual_put)
+ 
+    print("\nRaw model predictions:")
+ 
+    print("Raw CALL predictions:", raw_call)
+ 
+    print("Raw PUT predictions:", raw_put)
+ 
+    print("\nCalibrated predictions:")
+ 
+    print("Calibrated CALL predictions:", calibrated_call)
+ 
+    print("Calibrated PUT predictions:", calibrated_put)
+ 
+    print("\nRaw probability statistics:")
+ 
+    print(
+        "Minimum:",
+        round(float(raw_probabilities.min()), 4)
+    )
+ 
+    print(
+        "Maximum:",
+        round(float(raw_probabilities.max()), 4)
+    )
+ 
+    print(
+        "Mean:",
+        round(float(raw_probabilities.mean()), 4)
+    )
+ 
+    print("\nCalibrated probability statistics:")
+ 
+    print(
+        "Minimum:",
+        round(float(probabilities.min()), 4)
+    )
+ 
+    print(
+        "Maximum:",
+        round(float(probabilities.max()), 4)
+    )
+ 
+    print(
+        "Mean:",
+        round(float(probabilities.mean()), 4)
+    )
+ 
+    print("=============================================")
+ 
+    # --------------------------------------------------------
+    # CALCULATE ACCURACY
+    # --------------------------------------------------------
+ 
+    raw_accuracy = accuracy_score(
+        y_test,
+        raw_predictions
+    )
+ 
+    calibrated_accuracy = accuracy_score(
+        y_test,
+        predictions
+    )
+ 
+    balanced = balanced_accuracy_score(
+        y_test,
+        predictions
+    )
+ 
+    majority = y_test.value_counts(
+        normalize=True
+    ).max()
+ 
+    brier = brier_score_loss(
+        y_test,
+        probabilities
+    )
+ 
+    # --------------------------------------------------------
+    # EVALUATE SELECTED CALL / PUT SIGNALS
+    # --------------------------------------------------------
+ 
+    signals = evaluate_signals(
+        probabilities,
+        y_test,
+        threshold
+    )
+ 
+    # --------------------------------------------------------
+    # DISPLAY FINAL TEST RESULTS
+    # --------------------------------------------------------
+ 
+    print("\n========== FINAL MODEL TEST ==========")
+ 
+    print("Test samples:", len(y_test))
+ 
+    print(
+        "Raw model accuracy:",
+        round(raw_accuracy * 100, 2),
+        "%"
+    )
+ 
+    print(
+        "Calibrated accuracy:",
+        round(calibrated_accuracy * 100, 2),
+        "%"
+    )
+ 
+    print(
+        "Balanced accuracy:",
+        round(balanced * 100, 2),
+        "%"
+    )
+ 
+    print(
+        "Majority baseline:",
+        round(majority * 100, 2),
+        "%"
+    )
+ 
+    print(
+        "Brier score:",
+        round(brier, 4)
+    )
+ 
+    print(
+        "Confidence threshold:",
+        threshold
+    )
+ 
+    print(
+        "Selected signals:",
+        signals["signals"]
+    )
+ 
+    print(
+        "CALL signals:",
+        signals["calls"]
+    )
+ 
+    print(
+        "PUT signals:",
+        signals["puts"]
+    )
+ 
+    print(
+        "Signal coverage:",
+        round(signals["coverage"] * 100, 2),
+        "%"
+    )
+ 
+    if signals["accuracy"] is not None:
+ 
+        print(
+            "Selected signal accuracy:",
+            round(
+                signals["accuracy"] * 100,
+                2
+            ),
+            "%"
+        )
+ 
+    else:
+ 
+        print("Selected signal accuracy: N/A")
+ 
+    # --------------------------------------------------------
+    # CLASSIFICATION REPORT
+    # --------------------------------------------------------
+ 
+    print("\nClassification report:")
+ 
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            zero_division=0
+        )
+    )
+ 
+    # --------------------------------------------------------
+    # CONFUSION MATRICES
+    # --------------------------------------------------------
+ 
+    print("\nRaw confusion matrix:")
+ 
+    print(
+        confusion_matrix(
+            y_test,
+            raw_predictions,
+            labels=[0, 1]
+        )
+    )
+ 
+    print("\nCalibrated confusion matrix:")
+ 
+    print(
+        confusion_matrix(
+            y_test,
+            predictions,
+            labels=[0, 1]
+        )
+    )
+ 
+    print("======================================")
+ 
+    # --------------------------------------------------------
+    # RETURN METRICS FOR MODEL SAVING
+    # --------------------------------------------------------
+ 
+    return {
+        "raw_accuracy": float(raw_accuracy),
+        "directional_accuracy": float(calibrated_accuracy),
+        "balanced_accuracy": float(balanced),
+        "majority_baseline": float(majority),
+        "brier_score": float(brier),
+        "selected_signal_accuracy": signals["accuracy"],
+        "selected_signals": signals["signals"],
+        "signal_coverage": signals["coverage"]
+    }
+Step 3: Add class-distribution diagnostics
+Inside main(), find:
+
+
+
+(
+    train,
+    calibration,
+    selection,
+    test
+) = split_data(
+    data,
+    features
+)
+ 
+Immediately after it, add:
+
+
+
+# Display class distributions for every dataset.
+ 
+print("\n========== CLASS DISTRIBUTION ==========")
+ 
+for name, frame in [
+    ("TRAINING", train),
+    ("CALIBRATION", calibration),
+    ("SELECTION", selection),
+    ("TEST", test)
+]:
+ 
+    print(f"\n{name}:")
+ 
+    print(
+        frame["target"]
+        .value_counts()
+        .sort_index()
+    )
+ 
+print("========================================")
+Step 4: Save and run
+Save in Nano:
+
+Ctrl + O
+Enter
+Ctrl + X
+Check syntax:
+
+
+
+python3 -m py_compile ml.py
+Run:
+
+
+
+python3 ml.py --asset nifty
+
+
+========
+
+
+The new output will tell us whether:
+
+The raw model predicts mostly CALL.
+Calibration changes the prediction distribution.
+Training and testing have different class balances.
+The model is worse than the majority-class baseline.
+High-confidence filtering is selecting useful signals.
+
+Important: These changes add diagnostics. They do not themselves improve accuracy.
+
+Once we see the results, we can decide whether to change class weighting, calibration, labeling, or model selection.
+
+My recommendation: Diagnose the 28.85% NIFTY accuracy first. Do not add more libraries until we understand why the model predicts CALL so frequently.You've used your daily chat limit. Please try again tomorrow.
+    
