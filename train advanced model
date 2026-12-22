@@ -1,0 +1,1707 @@
+Step 1: Install the libraries
+Run in your Ubuntu terminal:
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+
+python3 -m pip install --upgrade numpy pandas scikit-learn xgboost lightgbm catboost optuna ta scipy joblib python-dotenv sqlalchemy "psycopg[binary]"
+
+Step 3: Replace ml.py
+nano ml.py
+
+===
+
+"""
+ADVANCED NIFTY + WTI MACHINE LEARNING MODEL
+
+Algorithms:
+    Random Forest
+    XGBoost
+    LightGBM
+    CatBoost
+
+Additional capabilities:
+    Technical indicators
+    Market-regime detection
+    Optuna XGBoost tuning
+    Chronological data splitting
+    Probability calibration
+    CALL / PUT / WAIT signals
+    Confidence threshold selection
+    Out-of-sample evaluation
+    Model saving
+
+IMPORTANT:
+    Predictions are experimental.
+    No real trading orders are placed.
+"""
+
+# ============================================================
+# STEP 1: IMPORT LIBRARIES
+# ============================================================
+
+import os
+import argparse
+import logging
+import warnings
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import joblib
+import optuna
+
+from dotenv import load_dotenv
+
+from sqlalchemy import select
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    classification_report,
+    brier_score_loss
+)
+
+from sklearn.model_selection import TimeSeriesSplit
+
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+from catboost import CatBoostClassifier
+
+from ta.momentum import (
+    RSIIndicator,
+    ROCIndicator,
+    StochRSIIndicator,
+    WilliamsRIndicator
+)
+
+from ta.trend import (
+    MACD,
+    ADXIndicator
+)
+
+from ta.volatility import (
+    AverageTrueRange,
+    BollingerBands
+)
+
+from database import SessionLocal, Candle
+
+
+# ============================================================
+# STEP 2: CONFIGURATION
+# ============================================================
+
+load_dotenv(override=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+logger = logging.getLogger("advanced_ml")
+
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning
+)
+
+# Number of completed candles ahead to predict.
+PREDICTION_HORIZON = 15
+
+# ATR multiplier used to define meaningful moves.
+ATR_MULTIPLIER = 0.5
+
+# Candidate confidence thresholds.
+CONFIDENCE_THRESHOLDS = [
+    0.60,
+    0.65,
+    0.70,
+    0.75,
+    0.80,
+    0.85
+]
+
+# Minimum selected signals required during validation.
+MIN_VALIDATION_SIGNALS = 20
+
+# Minimum raw candles for initial training.
+MIN_CANDLES = 2000
+
+# Number of Optuna optimization trials.
+OPTUNA_TRIALS = 30
+
+# Expected candle interval in minutes.
+CANDLE_INTERVAL_MINUTES = 1
+
+# Maximum permitted age for a current signal.
+MAX_SIGNAL_AGE_SECONDS = 300
+
+# Model output directory.
+MODEL_DIR = Path("models")
+
+MODEL_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+# Reproducibility.
+RANDOM_STATE = 42
+
+np.random.seed(RANDOM_STATE)
+
+
+# ============================================================
+# STEP 3: LOAD POSTGRESQL MARKET DATA
+# ============================================================
+
+def load_market_data(asset):
+
+    logger.info(
+        "Loading %s candles from PostgreSQL",
+        asset.upper()
+    )
+
+    with SessionLocal() as db:
+
+        statement = (
+            select(Candle)
+            .where(Candle.asset == asset)
+            .order_by(Candle.start_time.asc())
+        )
+
+        rows = db.scalars(statement).all()
+
+        records = []
+
+        for row in rows:
+
+            records.append({
+                "time": row.start_time,
+                "open": float(row.open),
+                "high": float(row.high),
+                "low": float(row.low),
+                "close": float(row.close)
+            })
+
+    if not records:
+        raise ValueError(
+            f"No market candles found for {asset}"
+        )
+
+    data = pd.DataFrame(records)
+
+    data["time"] = pd.to_datetime(
+        data["time"],
+        utc=True
+    )
+
+    data = data.drop_duplicates(
+        subset=["time"],
+        keep="last"
+    )
+
+    data = data.sort_values("time")
+
+    data = data.set_index("time")
+
+    # Remove invalid OHLC records.
+    valid = (
+        (data[["open", "high", "low", "close"]] > 0).all(axis=1)
+        & (data["high"] >= data[["open", "close", "low"]].max(axis=1))
+        & (data["low"] <= data[["open", "close", "high"]].min(axis=1))
+    )
+
+    data = data.loc[valid].copy()
+
+    # The newest Yahoo candle may still be forming.
+    # Exclude it conservatively.
+    if len(data) > 0:
+        data = data.iloc[:-1].copy()
+
+    if len(data) < MIN_CANDLES:
+
+        raise ValueError(
+            f"{asset}: Only {len(data)} completed candles. "
+            f"At least {MIN_CANDLES} required for initial training."
+        )
+
+    # Detect unexpected intraday candle spacing.
+    differences = (
+        data.index.to_series()
+        .diff()
+        .dt.total_seconds()
+        .div(60)
+        .dropna()
+    )
+
+    regular = differences[
+        differences <= 30
+    ]
+
+    if regular.empty:
+        raise ValueError("Cannot determine candle interval.")
+
+    common_interval = regular.mode().iloc[0]
+
+    if common_interval != CANDLE_INTERVAL_MINUTES:
+
+        raise ValueError(
+            f"Expected {CANDLE_INTERVAL_MINUTES}-minute candles, "
+            f"but dominant interval is {common_interval} minutes. "
+            "Check for mixed candle timeframes."
+        )
+
+    logger.info(
+        "Loaded %s completed candles",
+        len(data)
+    )
+
+    return data
+
+
+# ============================================================
+# STEP 4: CREATE ADVANCED FEATURES
+# ============================================================
+
+def create_features(df):
+
+    data = df.copy()
+
+    close = data["close"]
+    high = data["high"]
+    low = data["low"]
+    open_price = data["open"]
+
+    # --------------------------------------------------------
+    # PRICE RETURNS
+    # --------------------------------------------------------
+
+    for period in [1, 3, 5, 10, 20]:
+
+        data[f"return_{period}"] = (
+            close.pct_change(period)
+        )
+
+    # --------------------------------------------------------
+    # EMA TREND INDICATORS
+    # --------------------------------------------------------
+
+    for period in [9, 21, 50, 200]:
+
+        ema = close.ewm(
+            span=period,
+            adjust=False,
+            min_periods=period
+        ).mean()
+
+        data[f"ema_distance_{period}"] = (
+            close / ema - 1
+        )
+
+        data[f"ema_slope_{period}"] = (
+            ema / ema.shift(3) - 1
+        )
+
+    # --------------------------------------------------------
+    # RSI
+    # --------------------------------------------------------
+
+    for period in [7, 14, 21]:
+
+        data[f"rsi_{period}"] = (
+            RSIIndicator(
+                close=close,
+                window=period
+            ).rsi()
+        )
+
+    # --------------------------------------------------------
+    # MACD
+    # --------------------------------------------------------
+
+    macd = MACD(
+        close=close,
+        window_slow=26,
+        window_fast=12,
+        window_sign=9
+    )
+
+    data["macd"] = (
+        macd.macd() / close
+    )
+
+    data["macd_signal"] = (
+        macd.macd_signal() / close
+    )
+
+    data["macd_histogram"] = (
+        macd.macd_diff() / close
+    )
+
+    # --------------------------------------------------------
+    # MOMENTUM
+    # --------------------------------------------------------
+
+    data["roc_10"] = (
+        ROCIndicator(
+            close=close,
+            window=10
+        ).roc()
+    )
+
+    data["stoch_rsi"] = (
+        StochRSIIndicator(
+            close=close,
+            window=14
+        ).stochrsi()
+    )
+
+    data["williams_r"] = (
+        WilliamsRIndicator(
+            high=high,
+            low=low,
+            close=close,
+            lbp=14
+        ).williams_r()
+    )
+
+    # --------------------------------------------------------
+    # ATR VOLATILITY
+    # --------------------------------------------------------
+
+    atr = AverageTrueRange(
+        high=high,
+        low=low,
+        close=close,
+        window=14
+    ).average_true_range()
+
+    data["atr_value"] = atr
+
+    data["atr_pct"] = (
+        atr / close
+    )
+
+    # --------------------------------------------------------
+    # ADX TREND STRENGTH
+    # --------------------------------------------------------
+
+    adx = ADXIndicator(
+        high=high,
+        low=low,
+        close=close,
+        window=14
+    )
+
+    data["adx"] = adx.adx()
+
+    data["adx_positive"] = adx.adx_pos()
+
+    data["adx_negative"] = adx.adx_neg()
+
+    # --------------------------------------------------------
+    # BOLLINGER BANDS
+    # --------------------------------------------------------
+
+    bands = BollingerBands(
+        close=close,
+        window=20,
+        window_dev=2
+    )
+
+    data["bollinger_width"] = (
+        bands.bollinger_wband()
+    )
+
+    data["bollinger_position"] = (
+        bands.bollinger_pband()
+    )
+
+    # --------------------------------------------------------
+    # CANDLE STRUCTURE
+    # --------------------------------------------------------
+
+    candle_range = (
+        high - low
+    ).replace(0, np.nan)
+
+    data["candle_body"] = (
+        close - open_price
+    ) / candle_range
+
+    data["upper_wick"] = (
+        high - pd.concat(
+            [open_price, close],
+            axis=1
+        ).max(axis=1)
+    ) / candle_range
+
+    data["lower_wick"] = (
+        pd.concat(
+            [open_price, close],
+            axis=1
+        ).min(axis=1) - low
+    ) / candle_range
+
+    data["candle_range"] = (
+        high - low
+    ) / close
+
+    # --------------------------------------------------------
+    # VOLATILITY FEATURES
+    # --------------------------------------------------------
+
+    returns = close.pct_change()
+
+    for period in [5, 10, 20]:
+
+        data[f"volatility_{period}"] = (
+            returns.rolling(
+                period,
+                min_periods=period
+            ).std()
+        )
+
+    data["volatility_ratio"] = (
+        data["volatility_5"]
+        / data["volatility_20"].replace(0, np.nan)
+    )
+
+    # --------------------------------------------------------
+    # MARKET REGIME FEATURES
+    # --------------------------------------------------------
+
+    data["trend_20"] = (
+        close / close.shift(20) - 1
+    )
+
+    data["trend_50"] = (
+        close / close.shift(50) - 1
+    )
+
+    data["range_20"] = (
+        high.rolling(20).max()
+        - low.rolling(20).min()
+    ) / close
+
+    # Market regime is an input feature, not a future label.
+    data["regime_trending"] = (
+        data["adx"] >= 25
+    ).astype(int)
+
+    data["regime_bullish"] = (
+        (data["trend_20"] > 0)
+        & (data["adx_positive"] > data["adx_negative"])
+    ).astype(int)
+
+    data["regime_bearish"] = (
+        (data["trend_20"] < 0)
+        & (data["adx_negative"] > data["adx_positive"])
+    ).astype(int)
+
+    # --------------------------------------------------------
+    # TIME FEATURES
+    # --------------------------------------------------------
+
+    india_time = data.index.tz_convert(
+        "Asia/Kolkata"
+    )
+
+    minutes = (
+        india_time.hour * 60
+        + india_time.minute
+    )
+
+    data["time_sin"] = np.sin(
+        2 * np.pi * minutes / 1440
+    )
+
+    data["time_cos"] = np.cos(
+        2 * np.pi * minutes / 1440
+    )
+
+    data["day_of_week"] = india_time.dayofweek
+
+    # --------------------------------------------------------
+    # FEATURE SELECTION
+    # --------------------------------------------------------
+
+    features = [
+        column
+        for column in data.columns
+        if column not in [
+            "open",
+            "high",
+            "low",
+            "close",
+            "atr_value"
+        ]
+    ]
+
+    data = data.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    return data, features
+
+
+# ============================================================
+# STEP 5: CREATE VOLATILITY-ADJUSTED LABELS
+# ============================================================
+
+def create_labels(data):
+
+    data = data.copy()
+
+    # Future close after the prediction horizon.
+    future_close = data["close"].shift(
+        -PREDICTION_HORIZON
+    )
+
+    # Future timestamp.
+    future_time = pd.Series(
+        data.index,
+        index=data.index
+    ).shift(-PREDICTION_HORIZON)
+
+    # Actual time between observations.
+    elapsed_minutes = (
+        future_time - pd.Series(
+            data.index,
+            index=data.index
+        )
+    ).dt.total_seconds() / 60
+
+    # Require consecutive one-minute observations.
+    expected_minutes = (
+        PREDICTION_HORIZON
+        * CANDLE_INTERVAL_MINUTES
+    )
+
+    continuous = (
+        elapsed_minutes == expected_minutes
+    )
+
+    # Future return.
+    future_return = (
+        future_close / data["close"] - 1
+    )
+
+    # Volatility-adjusted threshold.
+    threshold = (
+        data["atr_pct"] * ATR_MULTIPLIER
+    )
+
+    # NaN means the candle is not eligible for binary
+    # directional training.
+    target = pd.Series(
+        np.nan,
+        index=data.index
+    )
+
+    # CALL target.
+    target.loc[
+        continuous
+        & (future_return > threshold)
+    ] = 1
+
+    # PUT target.
+    target.loc[
+        continuous
+        & (future_return < -threshold)
+    ] = 0
+
+    # Small moves remain unlabeled.
+    data["target"] = target
+
+    return data
+
+
+# ============================================================
+# STEP 6: PREPARE TRAINING DATA
+# ============================================================
+
+def prepare_data(market_data):
+
+    data, features = create_features(
+        market_data
+    )
+
+    data = create_labels(data)
+
+    # Remove rows with missing features.
+    data = data.dropna(
+        subset=features
+    ).copy()
+
+    # Keep neutral rows for chronological boundaries.
+    return data, features
+
+
+# ============================================================
+# STEP 7: CHRONOLOGICAL SPLIT
+# ============================================================
+
+def split_data(data, features):
+
+    total = len(data)
+
+    # 70% development, 15% validation, 15% final test.
+    train_end = int(total * 0.70)
+
+    validation_end = int(total * 0.85)
+
+    gap = PREDICTION_HORIZON
+
+    # Remove overlapping label windows at boundaries.
+    train = data.iloc[
+        :train_end - gap
+    ].copy()
+
+    validation = data.iloc[
+        train_end:validation_end - gap
+    ].copy()
+
+    test = data.iloc[
+        validation_end:
+    ].copy()
+
+    # Split validation into calibration and selection.
+    middle = len(validation) // 2
+
+    calibration = validation.iloc[
+        :middle - gap
+    ].copy()
+
+    selection = validation.iloc[
+        middle:
+    ].copy()
+
+    # Use only labeled directional observations.
+    def labeled(frame):
+
+        return frame.dropna(
+            subset=["target"]
+        ).copy()
+
+    train = labeled(train)
+
+    calibration = labeled(calibration)
+
+    selection = labeled(selection)
+
+    test = labeled(test)
+
+    for name, frame in [
+        ("training", train),
+        ("calibration", calibration),
+        ("selection", selection),
+        ("testing", test)
+    ]:
+
+        if len(frame) < 30:
+            raise ValueError(
+                f"Insufficient {name} observations: "
+                f"{len(frame)}"
+            )
+
+    if train["target"].nunique() < 2:
+        raise ValueError(
+            "Training data contains only one class."
+        )
+
+    if calibration["target"].nunique() < 2:
+        raise ValueError(
+            "Calibration data contains only one class."
+        )
+
+    return (
+        train,
+        calibration,
+        selection,
+        test
+    )
+
+
+# ============================================================
+# STEP 8: CREATE MACHINE LEARNING MODELS
+# ============================================================
+
+def create_models():
+
+    models = {
+
+        "RandomForest": RandomForestClassifier(
+            n_estimators=300,
+            max_depth=6,
+            min_samples_leaf=5,
+            max_features="sqrt",
+            random_state=RANDOM_STATE,
+            n_jobs=-1
+        ),
+
+        "XGBoost": XGBClassifier(
+            n_estimators=400,
+            max_depth=3,
+            learning_rate=0.03,
+            min_child_weight=5,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=0.5,
+            reg_lambda=5.0,
+            objective="binary:logistic",
+            eval_metric="logloss",
+            tree_method="hist",
+            random_state=RANDOM_STATE,
+            n_jobs=4
+        ),
+
+        "LightGBM": LGBMClassifier(
+            n_estimators=400,
+            learning_rate=0.03,
+            num_leaves=15,
+            max_depth=5,
+            min_child_samples=30,
+            reg_lambda=5.0,
+            verbosity=-1,
+            random_state=RANDOM_STATE,
+            n_jobs=4
+        ),
+
+        "CatBoost": CatBoostClassifier(
+            iterations=400,
+            depth=4,
+            learning_rate=0.03,
+            l2_leaf_reg=5,
+            loss_function="Logloss",
+            verbose=False,
+            random_seed=RANDOM_STATE,
+            thread_count=4
+        )
+    }
+
+    return models
+
+
+# ============================================================
+# STEP 9: OPTUNA XGBOOST OPTIMIZATION
+# ============================================================
+
+def tune_xgboost(X_train, y_train):
+
+    logger.info(
+        "Starting Optuna XGBoost optimization"
+    )
+
+    # Chronological cross-validation.
+    cv = TimeSeriesSplit(
+        n_splits=3,
+        gap=PREDICTION_HORIZON
+    )
+
+    def objective(trial):
+
+        params = {
+            "n_estimators": trial.suggest_int(
+                "n_estimators", 150, 600
+            ),
+            "max_depth": trial.suggest_int(
+                "max_depth", 2, 6
+            ),
+            "learning_rate": trial.suggest_float(
+                "learning_rate", 0.01, 0.10,
+                log=True
+            ),
+            "min_child_weight": trial.suggest_int(
+                "min_child_weight", 2, 12
+            ),
+            "subsample": trial.suggest_float(
+                "subsample", 0.6, 1.0
+            ),
+            "colsample_bytree": trial.suggest_float(
+                "colsample_bytree", 0.6, 1.0
+            ),
+            "reg_lambda": trial.suggest_float(
+                "reg_lambda", 1.0, 10.0
+            ),
+            "objective": "binary:logistic",
+            "eval_metric": "logloss",
+            "tree_method": "hist",
+            "random_state": RANDOM_STATE,
+            "n_jobs": 4
+        }
+
+        scores = []
+
+        for train_idx, valid_idx in cv.split(X_train):
+
+            X_fold_train = X_train.iloc[train_idx]
+            y_fold_train = y_train.iloc[train_idx]
+
+            X_fold_valid = X_train.iloc[valid_idx]
+            y_fold_valid = y_train.iloc[valid_idx]
+
+            if y_fold_train.nunique() < 2:
+                continue
+
+            model = XGBClassifier(**params)
+
+            model.fit(
+                X_fold_train,
+                y_fold_train
+            )
+
+            predictions = model.predict(
+                X_fold_valid
+            )
+
+            score = balanced_accuracy_score(
+                y_fold_valid,
+                predictions
+            )
+
+            scores.append(score)
+
+        if not scores:
+            return 0.0
+
+        return float(np.mean(scores))
+
+    study = optuna.create_study(
+        direction="maximize",
+        sampler=optuna.samplers.TPESampler(
+            seed=RANDOM_STATE
+        )
+    )
+
+    study.optimize(
+        objective,
+        n_trials=OPTUNA_TRIALS,
+        show_progress_bar=False
+    )
+
+    logger.info(
+        "Best Optuna score: %.4f",
+        study.best_value
+    )
+
+    logger.info(
+        "Best parameters: %s",
+        study.best_params
+    )
+
+    params = study.best_params.copy()
+
+    params.update({
+        "objective": "binary:logistic",
+        "eval_metric": "logloss",
+        "tree_method": "hist",
+        "random_state": RANDOM_STATE,
+        "n_jobs": 4
+    })
+
+    return XGBClassifier(**params)
+
+
+# ============================================================
+# STEP 10: CALIBRATE MODEL PROBABILITIES
+# ============================================================
+
+def fit_calibrator(model, X_cal, y_cal):
+
+    # Get raw model probabilities.
+    raw_probabilities = model.predict_proba(
+        X_cal
+    )[:, 1]
+
+    # Avoid infinite logits.
+    clipped = np.clip(
+        raw_probabilities,
+        1e-6,
+        1 - 1e-6
+    )
+
+    logits = np.log(
+        clipped / (1 - clipped)
+    ).reshape(-1, 1)
+
+    # Sigmoid calibration using logistic regression.
+    calibrator = LogisticRegression(
+        random_state=RANDOM_STATE
+    )
+
+    calibrator.fit(
+        logits,
+        y_cal
+    )
+
+    return calibrator
+
+
+def calibrated_probabilities(
+    model,
+    calibrator,
+    X
+):
+
+    raw = model.predict_proba(X)[:, 1]
+
+    clipped = np.clip(
+        raw,
+        1e-6,
+        1 - 1e-6
+    )
+
+    logits = np.log(
+        clipped / (1 - clipped)
+    ).reshape(-1, 1)
+
+    return calibrator.predict_proba(
+        logits
+    )[:, 1]
+
+
+# ============================================================
+# STEP 11: EVALUATE CALL / PUT / WAIT
+# ============================================================
+
+def evaluate_signals(
+    probabilities,
+    actual,
+    threshold
+):
+
+    probabilities = np.asarray(probabilities)
+
+    actual = np.asarray(actual).astype(int)
+
+    # CALL when upward probability is sufficiently high.
+    call_mask = probabilities >= threshold
+
+    # PUT when downward probability is sufficiently high.
+    put_mask = probabilities <= (1 - threshold)
+
+    selected = call_mask | put_mask
+
+    signal_count = int(selected.sum())
+
+    if signal_count == 0:
+
+        return {
+            "signals": 0,
+            "accuracy": None,
+            "coverage": 0.0,
+            "calls": 0,
+            "puts": 0
+        }
+
+    predictions = (
+        probabilities[selected] >= 0.5
+    ).astype(int)
+
+    accuracy = accuracy_score(
+        actual[selected],
+        predictions
+    )
+
+    return {
+        "signals": signal_count,
+        "accuracy": float(accuracy),
+        "coverage": float(
+            signal_count / len(actual)
+        ),
+        "calls": int(call_mask.sum()),
+        "puts": int(put_mask.sum())
+    }
+
+
+# ============================================================
+# STEP 12: SELECT CONFIDENCE THRESHOLD
+# ============================================================
+
+def select_threshold(
+    probabilities,
+    actual
+):
+
+    candidates = []
+
+    for threshold in CONFIDENCE_THRESHOLDS:
+
+        result = evaluate_signals(
+            probabilities,
+            actual,
+            threshold
+        )
+
+        if (
+            result["signals"]
+            >= MIN_VALIDATION_SIGNALS
+        ):
+
+            candidates.append(
+                (threshold, result)
+            )
+
+    if not candidates:
+
+        # No threshold demonstrated sufficient coverage.
+        return None, None
+
+    # Maximize selected accuracy, then signal count.
+    best = max(
+        candidates,
+        key=lambda item: (
+            item[1]["accuracy"],
+            item[1]["signals"]
+        )
+    )
+
+    return best
+
+
+# ============================================================
+# STEP 13: TRAIN AND COMPARE MODELS
+# ============================================================
+
+def train_and_compare(
+    train,
+    calibration,
+    selection,
+    features
+):
+
+    X_train = train[features]
+    y_train = train["target"].astype(int)
+
+    X_cal = calibration[features]
+    y_cal = calibration["target"].astype(int)
+
+    X_select = selection[features]
+    y_select = selection["target"].astype(int)
+
+    models = create_models()
+
+    # Replace default XGBoost with tuned XGBoost.
+    models["XGBoost"] = tune_xgboost(
+        X_train,
+        y_train
+    )
+
+    results = {}
+
+    for name, model in models.items():
+
+        logger.info(
+            "Training %s",
+            name
+        )
+
+        # Train on historical training observations.
+        model.fit(
+            X_train,
+            y_train
+        )
+
+        # Fit calibration on a separate period.
+        calibrator = fit_calibrator(
+            model,
+            X_cal,
+            y_cal
+        )
+
+        # Evaluate on the threshold-selection period.
+        probabilities = calibrated_probabilities(
+            model,
+            calibrator,
+            X_select
+        )
+
+        # Standard directional accuracy.
+        directional = accuracy_score(
+            y_select,
+            (probabilities >= 0.5).astype(int)
+        )
+
+        # Select confidence threshold.
+        threshold, signal_result = select_threshold(
+            probabilities,
+            y_select
+        )
+
+        results[name] = {
+            "model": model,
+            "calibrator": calibrator,
+            "threshold": threshold,
+            "directional_accuracy": float(directional),
+            "signal_result": signal_result
+        }
+
+        logger.info(
+            "%s directional validation accuracy: %.2f%%",
+            name,
+            directional * 100
+        )
+
+        if signal_result is not None:
+
+            logger.info(
+                "%s selected accuracy: %.2f%% | "
+                "signals=%s | threshold=%.2f",
+                name,
+                signal_result["accuracy"] * 100,
+                signal_result["signals"],
+                threshold
+            )
+
+        else:
+
+            logger.warning(
+                "%s: No eligible confidence threshold",
+                name
+            )
+
+    return results
+
+
+# ============================================================
+# STEP 14: SELECT BEST MODEL
+# ============================================================
+
+def select_best_model(results):
+
+    eligible = {
+        name: result
+        for name, result in results.items()
+        if result["threshold"] is not None
+    }
+
+    if not eligible:
+
+        raise ValueError(
+            "No model produced enough high-confidence "
+            "validation signals. More data or a revised "
+            "strategy is required."
+        )
+
+    best_name = max(
+        eligible,
+        key=lambda name: (
+            eligible[name]["signal_result"]["accuracy"],
+            eligible[name]["signal_result"]["signals"]
+        )
+    )
+
+    return best_name, eligible[best_name]
+
+
+# ============================================================
+# STEP 15: FINAL UNSEEN TEST
+# ============================================================
+
+def evaluate_test(
+    result,
+    test,
+    features
+):
+
+    model = result["model"]
+
+    calibrator = result["calibrator"]
+
+    threshold = result["threshold"]
+
+    X_test = test[features]
+
+    y_test = test["target"].astype(int)
+
+    probabilities = calibrated_probabilities(
+        model,
+        calibrator,
+        X_test
+    )
+
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    accuracy = accuracy_score(
+        y_test,
+        predictions
+    )
+
+    balanced = balanced_accuracy_score(
+        y_test,
+        predictions
+    )
+
+    majority = y_test.value_counts(
+        normalize=True
+    ).max()
+
+    brier = brier_score_loss(
+        y_test,
+        probabilities
+    )
+
+    signals = evaluate_signals(
+        probabilities,
+        y_test,
+        threshold
+    )
+
+    print("\n========== FINAL MODEL TEST ==========")
+
+    print("Test samples:", len(test))
+
+    print(
+        "Directional accuracy:",
+        round(accuracy * 100, 2),
+        "%"
+    )
+
+    print(
+        "Balanced accuracy:",
+        round(balanced * 100, 2),
+        "%"
+    )
+
+    print(
+        "Majority baseline:",
+        round(majority * 100, 2),
+        "%"
+    )
+
+    print(
+        "Brier score:",
+        round(brier, 4)
+    )
+
+    print(
+        "Confidence threshold:",
+        threshold
+    )
+
+    print(
+        "Selected signals:",
+        signals["signals"]
+    )
+
+    print(
+        "CALL signals:",
+        signals["calls"]
+    )
+
+    print(
+        "PUT signals:",
+        signals["puts"]
+    )
+
+    print(
+        "Signal coverage:",
+        round(signals["coverage"] * 100, 2),
+        "%"
+    )
+
+    if signals["accuracy"] is not None:
+
+        print(
+            "Selected signal accuracy:",
+            round(
+                signals["accuracy"] * 100,
+                2
+            ),
+            "%"
+        )
+
+    else:
+
+        print(
+            "Selected signal accuracy: N/A"
+        )
+
+    print("\nClassification report:")
+
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            zero_division=0
+        )
+    )
+
+    print("Confusion matrix:")
+
+    print(
+        confusion_matrix(
+            y_test,
+            predictions,
+            labels=[0, 1]
+        )
+    )
+
+    print("======================================")
+
+    return {
+        "directional_accuracy": float(accuracy),
+        "balanced_accuracy": float(balanced),
+        "majority_baseline": float(majority),
+        "brier_score": float(brier),
+        "selected_signal_accuracy": signals["accuracy"],
+        "selected_signals": signals["signals"],
+        "signal_coverage": signals["coverage"]
+    }
+
+
+# ============================================================
+# STEP 16: SAVE MODEL
+# ============================================================
+
+def save_model(
+    asset,
+    result,
+    features,
+    model_name,
+    metrics
+):
+
+    path = (
+        MODEL_DIR
+        / f"{asset}_advanced_model.joblib"
+    )
+
+    package = {
+        "asset": asset,
+        "model": result["model"],
+        "calibrator": result["calibrator"],
+        "features": features,
+        "threshold": result["threshold"],
+        "model_name": model_name,
+        "prediction_horizon": PREDICTION_HORIZON,
+        "candle_interval_minutes": CANDLE_INTERVAL_MINUTES,
+        "atr_multiplier": ATR_MULTIPLIER,
+        "metrics": metrics,
+        "trained_at": datetime.now(
+            timezone.utc
+        ).isoformat()
+    }
+
+    joblib.dump(
+        package,
+        path
+    )
+
+    logger.info(
+        "Saved model: %s",
+        path
+    )
+
+
+# ============================================================
+# STEP 17: GENERATE LATEST SIGNAL
+# ============================================================
+
+def predict_latest(
+    market_data,
+    result,
+    features,
+    asset
+):
+
+    data, _ = create_features(
+        market_data
+    )
+
+    data = data.dropna(
+        subset=features
+    )
+
+    if data.empty:
+        logger.warning(
+            "No valid latest features."
+        )
+        return
+
+    latest = data.iloc[[-1]]
+
+    candle_time = latest.index[-1]
+
+    now = datetime.now(timezone.utc)
+
+    # This timestamp represents the candle's opening time.
+    candle_end = candle_time + pd.Timedelta(
+        minutes=CANDLE_INTERVAL_MINUTES
+    )
+
+    age = (
+        now - candle_end.to_pydatetime()
+    ).total_seconds()
+
+    # Never issue actionable signals on stale data.
+    if (
+        age < 0
+        or age > MAX_SIGNAL_AGE_SECONDS
+    ):
+
+        print("\n========== MARKET SIGNAL ==========")
+
+        print("Asset:", asset.upper())
+
+        print("Candle:", candle_time)
+
+        print("Signal: WAIT")
+
+        print("Reason: Market data is stale or incomplete.")
+
+        print("===================================")
+
+        return
+
+    probability_up = calibrated_probabilities(
+        result["model"],
+        result["calibrator"],
+        latest[features]
+    )[0]
+
+    probability_down = 1 - probability_up
+
+    threshold = result["threshold"]
+
+    if probability_up >= threshold:
+
+        signal = "CALL"
+
+    elif probability_down >= threshold:
+
+        signal = "PUT"
+
+    else:
+
+        signal = "WAIT"
+
+    print("\n========== MARKET SIGNAL ==========")
+
+    print("Asset:", asset.upper())
+
+    print("Candle:", candle_time)
+
+    print(
+        "Price:",
+        round(float(latest["close"].iloc[0]), 2)
+    )
+
+    print(
+        "CALL probability:",
+        round(probability_up * 100, 2),
+        "%"
+    )
+
+    print(
+        "PUT probability:",
+        round(probability_down * 100, 2),
+        "%"
+    )
+
+    print("Signal:", signal)
+
+    print("Confidence threshold:", threshold)
+
+    print("===================================")
+
+    print(
+        "Research signal only. Not a verified "
+        "profitable options trade."
+    )
+
+
+# ============================================================
+# STEP 18: MAIN WORKFLOW
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="Advanced NIFTY and WTI ML model"
+    )
+
+    parser.add_argument(
+        "--asset",
+        required=True,
+        choices=["nifty", "wti"]
+    )
+
+    args = parser.parse_args()
+
+    # Load completed historical candles.
+    market_data = load_market_data(
+        args.asset
+    )
+
+    # Create technical indicators and labels.
+    data, features = prepare_data(
+        market_data
+    )
+
+    logger.info(
+        "Generated %s features",
+        len(features)
+    )
+
+    # Split into chronological datasets.
+    (
+        train,
+        calibration,
+        selection,
+        test
+    ) = split_data(
+        data,
+        features
+    )
+
+    logger.info(
+        "Training=%s Calibration=%s "
+        "Selection=%s Test=%s",
+        len(train),
+        len(calibration),
+        len(selection),
+        len(test)
+    )
+
+    # Train all candidate models.
+    results = train_and_compare(
+        train,
+        calibration,
+        selection,
+        features
+    )
+
+    # Select using validation performance only.
+    best_name, best_result = select_best_model(
+        results
+    )
+
+    logger.info(
+        "Selected model: %s",
+        best_name
+    )
+
+    # Evaluate once on unseen test data.
+    metrics = evaluate_test(
+        best_result,
+        test,
+        features
+    )
+
+    # Save model and calibration settings.
+    save_model(
+        args.asset,
+        best_result,
+        features,
+        best_name,
+        metrics
+    )
+
+    # Generate a current research signal.
+    predict_latest(
+        market_data,
+        best_result,
+        features,
+        args.asset
+    )
+
+
+# ============================================================
+# STEP 19: EXECUTION
+# ============================================================
+
+if __name__ == "__main__":
+    main()
+
+    =====================
+
+
+    Step 4: Save and verify
+
+Save the file:
+
+Ctrl + O
+Enter
+Ctrl + X
+
+Then run:
+
+python3 -m py_compile ml.py
+
+No output means the Python syntax check passed.
+
+Step 5: Train WTI
+python3 ml.py --asset wti
+
+Your last confirmed WTI count was 1,271 candles, so the script will currently stop at its 2,000-candle minimum.
+
+You need additional historical data before training.
+
+Step 6: Train NIFTY
+python3 ml.py --asset nifty
+
+Your last confirmed NIFTY count was 375 candles, so this will also require more historical data.
+
+The minimum of 2,000 candles is only an initial execution threshold, not proof that the dataset is large enough for reliable accuracy estimation.
+
+
+===========
+
+Step 7: What output will you receive?
+
+After sufficient data is available, the model will compare:
+
+Random Forest
+XGBoost with Optuna tuning
+LightGBM
+CatBoost
+
+It will then report the selected model's performance on an unseen test period.
+
+An illustrative report might look like:
+
+
+==============
+
+
+========== FINAL MODEL TEST ==========
+
+Test samples: 1200
+
+Directional accuracy: 61.50%
+Balanced accuracy: 60.90%
+Majority baseline: 52.10%
+
+Confidence threshold: 0.80
+
+Selected signals: 150
+CALL signals: 85
+PUT signals: 65
+
+Signal coverage: 12.50%
+Selected signal accuracy: 76.00%
+
+======================================
+
+
+
+
+python3 ml.py --asset nifty
+and:
+
+
+
+python3 ml.py --asset wti
+
