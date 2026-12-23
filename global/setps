@@ -1,0 +1,116 @@
+analysis_engine.py.
+
+Step 1: Extract the files
+
+Copy the ZIP into your Ubuntu backend directory.
+
+cd ~/Advanced-AI-Bot/backend
+unzip global_market_upgrade.zip
+Step 2: Activate your environment
+source venv/bin/activate
+
+Install any missing dependencies:
+
+python3 -m pip install yfinance pandas numpy scikit-learn sqlalchemy joblib python-dotenv "psycopg[binary]"
+Step 3: Download global-market data
+python3 global_feed.py --period 5d --interval 1m
+
+The collector requests:
+
+NIFTY 50
+WTI crude oil
+S&P 500
+NASDAQ 100
+Dow Jones
+DAX
+FTSE 100
+CAC 40
+USD/INR
+India VIX
+
+It saves available candles in your existing PostgreSQL candles table, using separate asset identifiers.
+
+Note: Yahoo Finance may not provide 1-minute data for every symbol. Missing data is reported rather than fabricated.
+
+Step 4: Generate global-market features
+
+Run:
+
+python3 global_features.py
+
+This checks the available historical data and creates features such as:
+
+NIFTY returns
+WTI returns
+US market returns
+European market returns
+Currency movements
+India VIX movements
+
+The code uses backward timestamp alignment and rejects global observations older than five minutes.
+
+It does not assume that falling WTI always means rising NIFTY.
+
+Step 5: Train the global-market model
+
+Run:
+
+python3 global_ml.py --train
+ 
+
+This trains a gradient-boosting classifier and evaluates it on a later, unseen historical period.
+
+It reports:
+
+Test accuracy
+Balanced accuracy
+Majority-class baseline
+Confusion matrix
+Test-period timestamps
+
+The trained model is saved as:
+
+models/nifty_global_model.joblib
+Step 6: Generate a prediction
+
+Run:
+
+python3 global_ml.py --predict
+
+The output includes:
+
+NIFTY candle timestamp
+Candle age
+UP probability
+Directional bias: CALL / PUT
+Paper signal: CALL / PUT / WAIT
+Historical test metrics
+
+The program does not place trades.
+
+Important limitations
+
+This is an initial executable global-market ML experiment, not yet your complete production-style paper-trading engine.
+
+It does not yet combine news sentiment with global features.
+It does not yet connect its predictions to FastAPI.
+It does not yet calculate TP1, TP2 and SL.
+It does not implement full walk-forward backtesting.
+Its probabilities are not calibrated.
+Yahoo Finance publication delays are not fully measurable from historical candle timestamps.
+
+Your existing analysis_engine.py already calculates hypothetical TP1, TP2 and strict SL levels. The next integration is to connect the validated global model to that engine.
+
+My recommendation
+
+Execute the files in this order:
+
+python3 global_feed.py --period 5d --interval 1m
+python3 global_features.py
+python3 global_ml.py --train
+python3 global_ml.py --predict
+ 
+
+The code passed Python syntax checks, but has not been run against your actual PostgreSQL database.
+
+First, verify that enough synchronized global-market data is available. Then we can measure whether the additional markets improve NIFTY predictions rather than simply making the model more complicated.
