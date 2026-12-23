@@ -167,6 +167,262 @@ Do not create a second FastAPI application. Use your existing app.
 
 If your file is named main rather than main.py, rename it only after checking how your project starts the backend.
 
+
+========================
+
+"""FastAPI read-only market dashboard for NIFTY and WTI.
+
+Yahoo Finance candles live in PostgreSQL. Manual prices are temporary,
+server-timestamped observations, not exchange ticks or candle replacements.
+No brokerage/order endpoints are provided.
+"""
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from math import isfinite
+from threading import Lock
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from database import initialize, SessionLocal, Tick, Candle, Prediction, NewsSnapshot
+
+# The frontend can request these market identifiers. Add others only if supported.
+ASSETS = ("nifty", "wti")
+MANUAL_MAX_AGE_SECONDS = 60
+CANDLE_LIMIT = 500
+
+# This cache is intentionally temporary and local to ONE Uvicorn worker.
+# For multiple workers or persistence, replace it with a database table.
+_manual_prices = {}
+_manual_lock = Lock()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize missing tables when FastAPI starts, without deleting rows."""
+    initialize()
+    yield
+
+
+app = FastAPI(title="AI Paper Trading Dashboard", lifespan=lifespan)
+
+# Local React/Vite development origins. Restrict origins in production.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+def checked_asset(asset: str) -> str:
+    """Reject unknown markets rather than querying arbitrary identifiers."""
+    normalized = asset.strip().lower()
+    if normalized not in ASSETS:
+        raise HTTPException(status_code=404, detail=f"Unknown market: {asset}")
+    return normalized
+
+
+def utc_string(value):
+    """Serialize stored timestamps without assuming all DB drivers are identical."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        # PostgreSQL should use timestamptz; treat naive legacy values as UTC.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return str(value)
+
+
+def timestamp_seconds(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return int(value.timestamp())
+
+
+def row_field(row, field, default=None):
+    """Read an optional ORM field safely, supporting older model versions."""
+    return getattr(row, field, default)
+
+
+class ManualPriceInput(BaseModel):
+    """Input must be a positive, finite observation."""
+    asset: str
+    price: float = Field(gt=0)
+
+
+@app.post("/market/manual-price")
+def set_manual_price(data: ManualPriceInput):
+    """Record a manually observed price; never overwrite Yahoo candles."""
+    asset = checked_asset(data.asset)
+    if not isfinite(data.price):
+        raise HTTPException(status_code=422, detail="Price must be finite")
+    observation = {
+        "asset": asset,
+        "price": data.price,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": "manual",
+    }
+    with _manual_lock:
+        _manual_prices[asset] = observation
+    return observation
+
+
+@app.get("/market/manual-price/{asset}")
+def get_manual_price(asset: str):
+    """Return only a fresh manual observation; 409 means stale."""
+    asset = checked_asset(asset)
+    with _manual_lock:
+        observation = _manual_prices.get(asset)
+    if observation is None:
+        raise HTTPException(status_code=404, detail="No manual price entered")
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(observation["timestamp"])).total_seconds()
+    if age > MANUAL_MAX_AGE_SECONDS:
+        raise HTTPException(status_code=409, detail="Manual price is stale")
+    return {**observation, "age_seconds": round(max(0.0, age), 1)}
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "mode": "paper-only",
+        "data_source": "Yahoo Finance candles + optional manual price",
+        "note": "No broker feed or order execution is connected",
+    }
+
+
+@app.get("/api/markets")
+def markets():
+    return list(ASSETS)
+
+
+@app.get("/api/candles/{asset}")
+def candles(asset: str):
+    """Return latest stored OHLC rows in chronological order."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(CANDLE_LIMIT)
+        ).all()
+        return [
+            {
+                "time": timestamp_seconds(r.start_time),
+                "open": float(r.open), "high": float(r.high),
+                "low": float(r.low), "close": float(r.close),
+            }
+            for r in reversed(rows)
+        ]
+
+
+@app.get("/api/status/{asset}")
+def status(asset: str):
+    """Show latest Yahoo candle and any manual observation without mixing them."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        candle = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(1)
+        ).first()
+        tick = db.scalars(
+            select(Tick).where(Tick.asset == asset)
+            .order_by(Tick.received_time.desc()).limit(1)
+        ).first() if hasattr(Tick, "received_time") else None
+
+    with _manual_lock:
+        manual = _manual_prices.get(asset)
+    if manual:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(manual["timestamp"])).total_seconds()
+        manual_info = {**manual, "age_seconds": round(max(age, 0), 1),
+                       "fresh": age <= MANUAL_MAX_AGE_SECONDS}
+    else:
+        manual_info = None
+
+    return {
+        "asset": asset,
+        "latest_candle": None if candle is None else {
+            "time": utc_string(candle.start_time),
+            "close": float(candle.close),
+            "source": "stored_candle",
+        },
+        "manual_price": manual_info,
+        "latest_broker_tick": None if tick is None else {
+            "received_time": utc_string(row_field(tick, "received_time")),
+            "price": row_field(tick, "price"),
+        },
+        "warning": "Manual price is not a live feed; stale candles cannot validate a scalp signal",
+    }
+
+
+@app.get("/api/predictions/{asset}")
+def predictions(asset: str):
+    """Return stored paper predictions, without generating new ones."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Prediction).where(Prediction.asset == asset)
+            .order_by(Prediction.candle_time.desc()).limit(100)
+        ).all()
+        return [
+            {"time": utc_string(r.candle_time), "signal": r.signal,
+             "score": row_field(r, "score"), "price": row_field(r, "price"),
+             "resolved": row_field(r, "resolved"), "correct": row_field(r, "correct")}
+            for r in rows
+        ]
+
+
+@app.get("/api/accuracy/{asset}")
+def accuracy(asset: str):
+    """Historical directional accuracy, NOT a scalp win rate."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Prediction).where(
+                Prediction.asset == asset,
+                Prediction.resolved.is_(True),
+                Prediction.signal != "WAIT",
+            )
+        ).all()
+    wins = sum(r.correct is True for r in rows)
+    return {
+        "evaluated": len(rows), "correct": wins,
+        "accuracy": wins / len(rows) if rows else None,
+        "note": "Directional evaluation only; not scalp win rate or net profit",
+    }
+
+
+@app.get("/api/news/{asset}")
+def news(asset: str):
+    """Latest descriptive RSS sentiment snapshot, if available."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        snapshot = db.scalars(
+            select(NewsSnapshot).where(NewsSnapshot.asset == asset)
+            .order_by(NewsSnapshot.captured_at.desc()).limit(1)
+        ).first()
+        if snapshot is None:
+            return {"asset": asset, "headline_count": 0, "sentiment": None,
+                    "captured_at": None}
+        return {
+            "asset": asset,
+            "headline_count": snapshot.headline_count,
+            "sentiment": snapshot.sentiment,
+            "captured_at": utc_string(snapshot.captured_at),
+        }
+
+
+
+
+
+==========================
 Step 5: Start FastAPI
 
 If your application is in main.py, run:
