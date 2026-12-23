@@ -221,6 +221,273 @@ Your next action: Run the news-collection command above. If it fails, share the 
 
 
 
+=================================
+
+"""Rate-limit-aware Google News RSS sentiment collector.
+
+- Uses PostgreSQL NewsSnapshot(asset, captured_at, headline_count, sentiment).
+- Reuses snapshots for 15 minutes, rather than requesting RSS every run.
+- Persists HTTP 429 cooldowns locally to survive process restarts.
+- Returns status metadata; missing news is NOT treated as neutral sentiment.
+- VADER measures headline language tone, NOT market direction.
+- Read-only market research: no trades or orders.
+"""
+
+import argparse
+import calendar
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import urlencode
+
+import feedparser
+import requests
+from dotenv import load_dotenv
+from sqlalchemy import select
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+load_dotenv(override=True)
+from database import SessionLocal, NewsSnapshot, initialize  # noqa: E402
+
+LOG = logging.getLogger("news")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+QUERIES = {
+    "nifty": "NIFTY India stock market Fed RBI crude oil",
+    "wti": "WTI crude oil OPEC inventories US dollar",
+    "sensex": "Sensex India stock market Fed RBI",
+    "natural_gas": "natural gas EIA storage LNG weather",
+}
+
+CACHE_MINUTES = 15
+DEFAULT_COOLDOWN_MINUTES = 15
+MAX_COOLDOWN_SECONDS = 24 * 3600
+TIMEOUT_SECONDS = 12
+MAX_HEADLINES = 30
+MAX_HEADLINE_AGE_SECONDS = 24 * 3600
+COOLDOWN_FILE = Path(__file__).resolve().parent / ".news_rate_limit.json"
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def aware_utc(value):
+    """Normalize database datetimes; assume UTC for older naive records."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def latest_snapshot(asset):
+    """Find the latest saved result for this market."""
+    with SessionLocal() as db:
+        row = db.scalars(
+            select(NewsSnapshot)
+            .where(NewsSnapshot.asset == asset)
+            .order_by(NewsSnapshot.captured_at.desc())
+            .limit(1)
+        ).first()
+        if row is None:
+            return None
+        return {
+            "asset": asset,
+            "headline_count": row.headline_count,
+            "sentiment": row.sentiment,
+            "captured_at": aware_utc(row.captured_at).isoformat(),
+        }
+
+
+def snapshot_response(snapshot, status, reason=None):
+    """Return a cached result with explicit age and freshness information."""
+    if snapshot is None:
+        result = {"status": status, "headline_count": None, "sentiment": None}
+    else:
+        age = (utc_now() - datetime.fromisoformat(snapshot["captured_at"])).total_seconds()
+        result = {
+            **snapshot,
+            "status": status,
+            "age_seconds": round(max(age, 0), 1),
+            "fresh": 0 <= age < CACHE_MINUTES * 60,
+        }
+    if reason:
+        result["reason"] = reason
+    return result
+
+
+def read_cooldown():
+    """Read a small persistent cooldown file; tolerate corruption."""
+    try:
+        value = json.loads(COOLDOWN_FILE.read_text(encoding="utf-8"))
+        return float(value.get("until_epoch", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+
+
+def write_cooldown(seconds):
+    """Persist a shared Google News cooldown across script restarts."""
+    until = max(read_cooldown(), time.time() + seconds)
+    temporary = COOLDOWN_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"until_epoch": until}), encoding="utf-8")
+    os.replace(temporary, COOLDOWN_FILE)
+    return until
+
+
+def retry_after_seconds(header):
+    """Support Retry-After as seconds or an HTTP date."""
+    if not header:
+        return DEFAULT_COOLDOWN_MINUTES * 60
+    try:
+        delay = float(header)
+    except (TypeError, ValueError):
+        try:
+            retry_date = parsedate_to_datetime(header)
+            if retry_date.tzinfo is None:
+                retry_date = retry_date.replace(tzinfo=timezone.utc)
+            delay = (retry_date - utc_now()).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            delay = DEFAULT_COOLDOWN_MINUTES * 60
+    return int(min(MAX_COOLDOWN_SECONDS, max(DEFAULT_COOLDOWN_MINUTES * 60, delay)))
+
+
+def update_news(asset):
+    """Fetch one market only when allowed, otherwise return cached/stale status."""
+    asset = asset.strip().lower()
+    if asset not in QUERIES:
+        raise ValueError(f"Unknown asset: {asset}. Supported: {', '.join(QUERIES)}")
+
+    previous = latest_snapshot(asset)
+    if previous:
+        age = (utc_now() - datetime.fromisoformat(previous["captured_at"])).total_seconds()
+        if 0 <= age < CACHE_MINUTES * 60:
+            LOG.info("%s: reusing recent PostgreSQL snapshot", asset.upper())
+            return snapshot_response(previous, "cached")
+
+    cooldown_left = read_cooldown() - time.time()
+    if cooldown_left > 0:
+        LOG.warning("Google News cooldown active for %.0f more seconds", cooldown_left)
+        return snapshot_response(previous, "rate_limited", f"Retry after at least {int(cooldown_left)} seconds")
+
+    params = urlencode({
+        "q": QUERIES[asset] + " when:1d",
+        "hl": "en-US", "gl": "US", "ceid": "US:en",
+    })
+    url = "https://news.google.com/rss/search?" + params
+
+    try:
+        response = requests.get(url, timeout=TIMEOUT_SECONDS,
+                                headers={"User-Agent": "Mozilla/5.0 (compatible; NewsResearch/1.0)"})
+        if response.status_code == 429:
+            seconds = retry_after_seconds(response.headers.get("Retry-After"))
+            write_cooldown(seconds)
+            LOG.warning("Google News HTTP 429. Cooling down for at least %s seconds", seconds)
+            return snapshot_response(previous, "rate_limited", "Google News HTTP 429; no new request will be made during cooldown")
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        # Do not leak URL/query parameters or claim that stale data is current.
+        LOG.warning("%s news request failed: %s", asset.upper(), type(exc).__name__)
+        return snapshot_response(previous, "unavailable", f"Request failed: {type(exc).__name__}")
+
+    feed = feedparser.parse(response.content)
+    if feed.bozo and not feed.entries:
+        return snapshot_response(previous, "unavailable", "RSS parse failed")
+
+    analyzer = SentimentIntensityAnalyzer()
+    scores = []
+    seen_titles = set()
+    now_epoch = utc_now().timestamp()
+    for entry in feed.entries[:MAX_HEADLINES]:
+        published = entry.get("published_parsed")
+        title = entry.get("title", "").strip()
+        if not published or not title:
+            continue
+        title_key = title.casefold()
+        if title_key in seen_titles:
+            continue
+        seen_titles.add(title_key)
+        age = now_epoch - calendar.timegm(published)
+        if not 0 <= age <= MAX_HEADLINE_AGE_SECONDS:
+            continue
+        scores.append(analyzer.polarity_scores(title)["compound"])
+
+    if not scores:
+        LOG.warning("%s: no eligible headlines; no neutral snapshot inserted", asset.upper())
+        return snapshot_response(previous, "no_recent_headlines", "No eligible timestamped headlines")
+
+    sentiment = sum(scores) / len(scores)
+    with SessionLocal() as db:
+        db.add(NewsSnapshot(
+            asset=asset,
+            captured_at=utc_now(),
+            headline_count=len(scores),
+            sentiment=sentiment,
+        ))
+        db.commit()
+
+    LOG.info("%s: saved %s headlines, sentiment %.4f", asset.upper(), len(scores), sentiment)
+    return snapshot_response(latest_snapshot(asset), "updated")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cached financial RSS headline sentiment")
+    parser.add_argument("--asset", choices=[*QUERIES, "all"], default="all")
+    args = parser.parse_args()
+    initialize()
+    assets = QUERIES if args.asset == "all" else [args.asset]
+    for asset in assets:
+        print(asset.upper() + ":", json.dumps(update_news(asset), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+===============
+
+
+Step 2: Verify syntax
+python3 -m py_compile news.py
+
+No output means the syntax check passed.
+
+Step 3: Collect news
+
+Run:
+
+python3 news.py --asset nifty
+
+Then:
+
+python3 news.py --asset wti
+
+Or collect all configured markets:
+
+python3 news.py --asset all
+Possible results
+Status	Meaning
+updated	New sentiment saved
+cached	Recent PostgreSQL snapshot reused
+rate_limited	Google News cooldown active
+unavailable	News request failed
+no_recent_headlines	No eligible headlines found
+
+When a request fails, the collector returns the previous snapshot if one exists, while identifying its age.
+
+Step 4: Check FastAPI
+
+Open:
+
+http://127.0.0.1:8000/api/news/nifty
+http://127.0.0.1:8000/api/news/wti
+
+
+
+
+
 
 
 
