@@ -1,0 +1,714 @@
+nano analysis_engine.py
+
+"""90-minute NIFTY/WTI paper-trading analysis engine.
+
+Reads existing PostgreSQL Candle rows. Computes technical trend and an
+illustrative CALL/PUT paper scenario with TP1, TP2 and strict SL.
+It never sends orders, claims a live price, or invents missing candles.
+
+Run: python3 analysis_engine.py --asset nifty
+     python3 analysis_engine.py --asset wti
+FastAPI can import analyze_market(asset) to obtain a JSON-serializable dict.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import joblib
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+from sqlalchemy import select
+
+load_dotenv(override=True)
+from database import SessionLocal, Candle, NewsSnapshot  # noqa: E402: database may use .env
+
+# --------------------------- PAPER SETTINGS ---------------------------
+ANALYSIS_MINUTES = 90       # Most recent 90 completed one-minute candles.
+HORIZON_MINUTES = 10        # Paper scenario expires after ten minutes.
+TP1_POINTS = 25.0          # NIFTY underlying points; experimental.
+TP2_POINTS = 50.0
+STOP_POINTS = 20.0         # Strict stop-loss measured from reference entry.
+MAX_CANDLE_AGE_SECONDS = 120
+MIN_VALID_BARS = 60        # Enough history for technical calculations.
+SUPPORTED_ASSETS = ("nifty", "wti")
+
+
+def _result(asset, status, reason, **extra):
+    """Consistent output for success and missing/stale-data cases."""
+    return {"asset": asset, "mode": "PAPER_ONLY", "status": status,
+            "reason": reason, **extra}
+
+
+def _rsi(close, period=14):
+    """Wilder-smoothed RSI using only historical closing prices."""
+    change = close.diff()
+    gain = change.clip(lower=0).ewm(alpha=1 / period, adjust=False,
+                                    min_periods=period).mean()
+    loss = (-change.clip(upper=0)).ewm(alpha=1 / period, adjust=False,
+                                       min_periods=period).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100)
+    rsi = rsi.mask((loss == 0) & (gain == 0), 50)
+    return rsi
+
+
+def _atr(frame, period=14):
+    """Average true range, in underlying price points."""
+    previous_close = frame.close.shift(1)
+    true_range = pd.concat([
+        frame.high - frame.low,
+        (frame.high - previous_close).abs(),
+        (frame.low - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    return true_range.rolling(period, min_periods=period).mean()
+
+
+def _load_candles(asset):
+    """Read OHLC without modifying existing PostgreSQL records."""
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(200)
+        ).all()
+    if not rows:
+        return pd.DataFrame()
+    records = [{"time": r.start_time, "open": float(r.open),
+                "high": float(r.high), "low": float(r.low),
+                "close": float(r.close)} for r in reversed(rows)]
+    df = pd.DataFrame(records)
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    df = df.drop_duplicates("time", keep="last").set_index("time").sort_index()
+    # Discard malformed OHLC rows, rather than quietly using them.
+    ohlc = df[["open", "high", "low", "close"]]
+    valid = (np.isfinite(ohlc).all(axis=1) & (ohlc > 0).all(axis=1)
+             & (df.high >= ohlc.max(axis=1))
+             & (df.low <= ohlc.min(axis=1)))
+    return df.loc[valid].copy()
+
+
+def analyze_market(asset="nifty", manual_price=None, manual_timestamp=None):
+    """Return a 90-minute directional assessment and a paper scenario.
+
+    Trend and candidate bias can be shown on delayed data, but such a scenario
+    is explicitly marked NON-ACTIONABLE. No order or simulated fill occurs.
+    """
+    asset = asset.strip().lower()
+    if asset not in SUPPORTED_ASSETS:
+        raise ValueError(f"Unsupported asset: {asset}")
+
+    frame = _load_candles(asset)
+    if frame.empty:
+        return _result(asset, "NO_DATA", "No candles stored in PostgreSQL")
+
+    now = pd.Timestamp.now(tz="UTC")
+    # Yahoo 1m timestamps denote the bar's opening. Exclude forming bars.
+    frame = frame.loc[frame.index + pd.Timedelta(minutes=1) <= now]
+    if len(frame) < MIN_VALID_BARS:
+        return _result(asset, "INSUFFICIENT_DATA",
+                       f"Need at least {MIN_VALID_BARS} completed candles",
+                       available_candles=len(frame))
+
+    # Select only the latest 90-minute time window, not 90 arbitrarily spaced rows.
+    window_start = frame.index[-1] - pd.Timedelta(minutes=ANALYSIS_MINUTES - 1)
+    recent = frame.loc[frame.index >= window_start].tail(ANALYSIS_MINUTES)
+    if len(recent) < MIN_VALID_BARS:
+        return _result(asset, "INSUFFICIENT_DATA", "Too few bars in the last 90-minute window",
+                       available_candles=len(recent))
+
+    # Prevent mixed 1m/15m candles from masquerading as continuous history.
+    gaps = recent.index.to_series().diff().dropna()
+    continuous = bool(gaps.eq(pd.Timedelta(minutes=1)).all())
+
+    close = recent.close
+    ema9 = close.ewm(span=9, adjust=False, min_periods=9).mean()
+    ema21 = close.ewm(span=21, adjust=False, min_periods=21).mean()
+    rsi = _rsi(close, 14)
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_signal = macd.ewm(span=9, adjust=False).mean()
+    histogram = macd - macd_signal
+    atr = _atr(recent, 14)
+
+    # Use only available, historical indicators; avoid ML accuracy claims.
+    metrics = [ema9.iloc[-1], ema21.iloc[-1], rsi.iloc[-1],
+               histogram.iloc[-1], atr.iloc[-1]]
+    if not all(np.isfinite(v) for v in metrics):
+        return _result(asset, "INSUFFICIENT_DATA", "Technical indicators unavailable")
+
+    price = float(close.iloc[-1])
+    bullish_votes = int(ema9.iloc[-1] > ema21.iloc[-1])
+    bullish_votes += int(rsi.iloc[-1] > 50)
+    bullish_votes += int(histogram.iloc[-1] > 0)
+    bullish_votes += int(price > float(close.iloc[-min(11, len(close))]))
+    bearish_votes = 4 - bullish_votes
+    # Show a directional bias even when confirmation is weak.
+    if bullish_votes > bearish_votes:
+        trend, bias, direction = "BULLISH", "CALL", 1
+    elif bearish_votes > bullish_votes:
+        trend, bias, direction = "BEARISH", "PUT", -1
+    else:
+        trend = "SIDEWAYS / MIXED"
+        bias = "CALL" if float(ema9.iloc[-1]) >= float(ema21.iloc[-1]) else "PUT"
+        direction = 1 if bias == "CALL" else -1
+
+    candle_end = recent.index[-1] + pd.Timedelta(minutes=1)
+    age_seconds = (now - candle_end).total_seconds()
+    fresh = 0 <= age_seconds <= MAX_CANDLE_AGE_SECONDS
+    confirmed = max(bullish_votes, bearish_votes) >= 3
+    data_status = "FRESH" if fresh and continuous else ("GAPPED" if not continuous else "DELAYED")
+    status = "PAPER_CANDIDATE" if fresh and continuous and confirmed else "RESEARCH_ONLY"
+
+    # -------------------- OPTIONAL MANUAL PRICE --------------------
+    # Manual input is never written into the historical Yahoo candle series.
+    manual = {"available": False, "fresh": False, "price": None}
+    if manual_price is not None and manual_timestamp is not None:
+        try:
+            observed = pd.Timestamp(manual_timestamp)
+            if observed.tzinfo is None:
+                observed = observed.tz_localize("UTC")
+            else:
+                observed = observed.tz_convert("UTC")
+            manual_age = (now - observed).total_seconds()
+            value = float(manual_price)
+            if np.isfinite(value) and value > 0:
+                manual = {"available": True, "fresh": 0 <= manual_age <= 60,
+                          "price": value, "age_seconds": round(max(manual_age, 0), 1)}
+        except (TypeError, ValueError):
+            pass
+
+    # -------------------- STORED NEWS SNAPSHOT --------------------
+    # News is descriptive context only; VADER is not a directional price model.
+    with SessionLocal() as db:
+        snapshot = db.scalars(select(NewsSnapshot).where(NewsSnapshot.asset == asset)
+                              .order_by(NewsSnapshot.captured_at.desc()).limit(1)).first()
+        if snapshot is None:
+            news = {"status": "UNAVAILABLE", "sentiment": None, "label": "UNKNOWN"}
+        else:
+            captured = pd.Timestamp(snapshot.captured_at)
+            captured = captured.tz_localize("UTC") if captured.tzinfo is None else captured.tz_convert("UTC")
+            news_age = (now - captured).total_seconds()
+            score = float(snapshot.sentiment) if snapshot.sentiment is not None else None
+            label = "UNKNOWN" if score is None else ("POSITIVE" if score >= .05 else "NEGATIVE" if score <= -.05 else "NEUTRAL")
+            news = {"status": "FRESH" if 0 <= news_age <= 900 else "STALE",
+                    "captured_at_utc": captured.isoformat(),
+                    "age_seconds": round(max(news_age, 0), 1),
+                    "headline_count": int(snapshot.headline_count),
+                    "sentiment": score, "label": label}
+
+    # -------------------- SAVED MACHINE LEARNING MODEL --------------------
+    # The model is optional and is NOT trusted if its saved test result was weak.
+    ml = {"status": "UNAVAILABLE", "direction": None, "probability_up": None}
+    model_path = Path(__file__).resolve().parent / "models" / f"{asset}_advanced_model.joblib"
+    if model_path.exists():
+        try:
+            # Only load joblib files created by you: pickle/joblib is executable.
+            package = joblib.load(model_path)
+            model = package["model"]
+            calibrator = package["calibrator"]
+            required = package["features"]
+            # Reuse the EXACT feature function used during training.
+            from ml import make_features, calibrated_up
+            feature_frame, _ = make_features(frame)
+            latest_features = feature_frame.iloc[[-1]]
+            if latest_features[required].isna().any(axis=None):
+                raise ValueError("Missing trained-model features")
+            prob = float(calibrated_up(model, calibrator, latest_features[required])[0])
+            metrics = package.get("test_metrics", {})
+            accuracy = metrics.get("calibrated_accuracy", metrics.get("directional_accuracy"))
+            baseline = metrics.get("majority_baseline")
+            trusted = (accuracy is not None and baseline is not None and accuracy > baseline)
+            ml = {"status": "RESEARCH_ONLY" if not trusted else "EVALUATED",
+                  "direction": "CALL" if prob >= .5 else "PUT",
+                  "probability_up": round(prob, 4),
+                  "test_accuracy": accuracy, "test_majority_baseline": baseline,
+                  "used_for_decision": False}
+        except Exception as exc:
+            ml = {"status": "ERROR", "reason": type(exc).__name__,
+                  "direction": None, "probability_up": None}
+
+    # Technical direction is the paper research baseline. Do not silently
+    # boost confidence with ML/news: their incremental value is unvalidated.
+    # Use manual price only for an updated reference entry when it is fresh.
+    reference_price = manual["price"] if manual["fresh"] else price
+    reference_source = "MANUAL" if manual["fresh"] else "YAHOO_STORED_CANDLE"
+
+    # These are hypothetical UNDERLYING levels, not option premium quotes.
+    levels = {"reference_entry": round(reference_price, 2),
+              "tp1": round(reference_price + direction * TP1_POINTS, 2),
+              "tp2": round(reference_price + direction * TP2_POINTS, 2),
+              "strict_sl": round(reference_price - direction * STOP_POINTS, 2),
+              "risk_points": STOP_POINTS,
+              "reward_points_tp1": TP1_POINTS,
+              "reward_points_tp2": TP2_POINTS,
+              "gross_rr_tp1": round(TP1_POINTS / STOP_POINTS, 2),
+              "gross_rr_tp2": round(TP2_POINTS / STOP_POINTS, 2)}
+
+    return _result(
+        asset, status,
+        "Momentum confirmation and fresh candles" if status == "PAPER_CANDIDATE"
+        else "Directional research scenario only; data or confirmation insufficient",
+        analyzed_at_utc=datetime.now(timezone.utc).isoformat(),
+        last_candle_utc=recent.index[-1].isoformat(),
+        candle_age_seconds=round(max(age_seconds, 0), 1),
+        data_status=data_status,
+        analysis_window_minutes=ANALYSIS_MINUTES,
+        available_window_bars=len(recent),
+        trend=trend,
+        directional_bias=bias,
+        paper_signal=bias if status == "PAPER_CANDIDATE" else "WAIT",
+        bullish_votes=bullish_votes,
+        bearish_votes=bearish_votes,
+        horizon_minutes=HORIZON_MINUTES,
+        indicators={"ema9": round(float(ema9.iloc[-1]), 2),
+                    "ema21": round(float(ema21.iloc[-1]), 2),
+                    "rsi14": round(float(rsi.iloc[-1]), 2),
+                    "macd_histogram": round(float(histogram.iloc[-1]), 4),
+                    "atr14_points": round(float(atr.iloc[-1]), 2)},
+        hypothetical_levels=levels,
+        entry_price_source=reference_source,
+        manual_price=manual,
+        ml_model=ml,
+        news_sentiment=news,
+        decision_method="TECHNICAL_BASELINE; ML and news shown separately pending validation",
+        warning="Paper research only; 10-minute target hits and stop-loss outcomes have not been backtested."
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="90-minute paper-trading analysis")
+    parser.add_argument("--asset", choices=SUPPORTED_ASSETS, default="nifty")
+    args = parser.parse_args()
+    print(json.dumps(analyze_market(args.asset), indent=2))
+
+
+if __name__ == "__main__":
+    main()
+================
+
+nano main.py
+
+"""FastAPI read-only market dashboard for NIFTY and WTI.
+
+Yahoo Finance candles live in PostgreSQL. Manual prices are temporary,
+server-timestamped observations, not exchange ticks or candle replacements.
+No brokerage/order endpoints are provided.
+"""
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from math import isfinite
+from threading import Lock
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+import pandas as pd  # EMA, RSI, and MACD from completed candles.
+
+from database import initialize, SessionLocal, Tick, Candle, Prediction, NewsSnapshot
+
+# The frontend can request these market identifiers. Add others only if supported.
+ASSETS = ("nifty", "wti")
+MANUAL_MAX_AGE_SECONDS = 60
+CANDLE_LIMIT = 500
+
+# This cache is intentionally temporary and local to ONE Uvicorn worker.
+# For multiple workers or persistence, replace it with a database table.
+_manual_prices = {}
+_manual_lock = Lock()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize missing tables when FastAPI starts, without deleting rows."""
+    initialize()
+    yield
+
+
+app = FastAPI(title="AI Paper Trading Dashboard", lifespan=lifespan)
+
+# Local React/Vite development origins. Restrict origins in production.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+def checked_asset(asset: str) -> str:
+    """Reject unknown markets rather than querying arbitrary identifiers."""
+    normalized = asset.strip().lower()
+    if normalized not in ASSETS:
+        raise HTTPException(status_code=404, detail=f"Unknown market: {asset}")
+    return normalized
+
+
+def utc_string(value):
+    """Serialize stored timestamps without assuming all DB drivers are identical."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        # PostgreSQL should use timestamptz; treat naive legacy values as UTC.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return str(value)
+
+
+def timestamp_seconds(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return int(value.timestamp())
+
+
+def row_field(row, field, default=None):
+    """Read an optional ORM field safely, supporting older model versions."""
+    return getattr(row, field, default)
+
+
+class ManualPriceInput(BaseModel):
+    """Input must be a positive, finite observation."""
+    asset: str
+    price: float = Field(gt=0)
+
+
+@app.post("/market/manual-price")
+def set_manual_price(data: ManualPriceInput):
+    """Record a manually observed price; never overwrite Yahoo candles."""
+    asset = checked_asset(data.asset)
+    if not isfinite(data.price):
+        raise HTTPException(status_code=422, detail="Price must be finite")
+    observation = {
+        "asset": asset,
+        "price": data.price,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": "manual",
+    }
+    with _manual_lock:
+        _manual_prices[asset] = observation
+    return observation
+
+
+@app.get("/market/manual-price/{asset}")
+def get_manual_price(asset: str):
+    """Return only a fresh manual observation; 409 means stale."""
+    asset = checked_asset(asset)
+    with _manual_lock:
+        observation = _manual_prices.get(asset)
+    if observation is None:
+        raise HTTPException(status_code=404, detail="No manual price entered")
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(observation["timestamp"])).total_seconds()
+    if age > MANUAL_MAX_AGE_SECONDS:
+        raise HTTPException(status_code=409, detail="Manual price is stale")
+    return {**observation, "age_seconds": round(max(0.0, age), 1)}
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "mode": "paper-only",
+        "data_source": "Yahoo Finance candles + optional manual price",
+        "note": "No broker feed or order execution is connected",
+    }
+
+
+@app.get("/api/markets")
+def markets():
+    return list(ASSETS)
+
+
+@app.get("/api/candles/{asset}")
+def candles(asset: str):
+    """Return latest stored OHLC rows in chronological order."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(CANDLE_LIMIT)
+        ).all()
+        return [
+            {
+                "time": timestamp_seconds(r.start_time),
+                "open": float(r.open), "high": float(r.high),
+                "low": float(r.low), "close": float(r.close),
+            }
+            for r in reversed(rows)
+        ]
+
+
+@app.get("/api/status/{asset}")
+def status(asset: str):
+    """Show latest Yahoo candle and any manual observation without mixing them."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        candle = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(1)
+        ).first()
+        tick = db.scalars(
+            select(Tick).where(Tick.asset == asset)
+            .order_by(Tick.received_time.desc()).limit(1)
+        ).first() if hasattr(Tick, "received_time") else None
+
+    with _manual_lock:
+        manual = _manual_prices.get(asset)
+    if manual:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(manual["timestamp"])).total_seconds()
+        manual_info = {**manual, "age_seconds": round(max(age, 0), 1),
+                       "fresh": age <= MANUAL_MAX_AGE_SECONDS}
+    else:
+        manual_info = None
+
+    return {
+        "asset": asset,
+        "latest_candle": None if candle is None else {
+            "time": utc_string(candle.start_time),
+            "close": float(candle.close),
+            "source": "stored_candle",
+        },
+        "manual_price": manual_info,
+        "latest_broker_tick": None if tick is None else {
+            "received_time": utc_string(row_field(tick, "received_time")),
+            "price": row_field(tick, "price"),
+        },
+        "warning": "Manual price is not a live feed; stale candles cannot validate a scalp signal",
+    }
+
+
+@app.get("/api/predictions/{asset}")
+def predictions(asset: str):
+    """Return stored paper predictions, without generating new ones."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Prediction).where(Prediction.asset == asset)
+            .order_by(Prediction.candle_time.desc()).limit(100)
+        ).all()
+        return [
+            {"time": utc_string(r.candle_time), "signal": r.signal,
+             "score": row_field(r, "score"), "price": row_field(r, "price"),
+             "resolved": row_field(r, "resolved"), "correct": row_field(r, "correct")}
+            for r in rows
+        ]
+
+
+@app.get("/api/accuracy/{asset}")
+def accuracy(asset: str):
+    """Historical directional accuracy, NOT a scalp win rate."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Prediction).where(
+                Prediction.asset == asset,
+                Prediction.resolved.is_(True),
+                Prediction.signal != "WAIT",
+            )
+        ).all()
+    wins = sum(r.correct is True for r in rows)
+    return {
+        "evaluated": len(rows), "correct": wins,
+        "accuracy": wins / len(rows) if rows else None,
+        "note": "Directional evaluation only; not scalp win rate or net profit",
+    }
+
+
+@app.get("/api/news/{asset}")
+def news(asset: str):
+    """Latest descriptive RSS sentiment snapshot, if available."""
+    asset = checked_asset(asset)
+    with SessionLocal() as db:
+        snapshot = db.scalars(
+            select(NewsSnapshot).where(NewsSnapshot.asset == asset)
+            .order_by(NewsSnapshot.captured_at.desc()).limit(1)
+        ).first()
+        if snapshot is None:
+            return {"asset": asset, "headline_count": 0, "sentiment": None,
+                    "captured_at": None}
+        return {
+            "asset": asset,
+            "headline_count": snapshot.headline_count,
+            "sentiment": snapshot.sentiment,
+            "captured_at": utc_string(snapshot.captured_at),
+        }
+
+
+# -------------------- 10-MINUTE SCALPING RESEARCH --------------------
+# These are UNDERLYING price levels, not option premiums or trade orders.
+SCALP_TARGET_1 = 25.0
+SCALP_TARGET_2 = 50.0
+SCALP_STOP = 20.0
+SCALP_MAX_CANDLE_AGE_SECONDS = 120
+SCALP_HORIZON_MINUTES = 10
+
+
+@app.get("/api/scalping/{asset}")
+def scalping(asset: str):
+    """Evaluate a fresh manual price against recent completed Yahoo candles.
+
+    Returns WAIT unless both sources are fresh and momentum agrees.
+    It does not promise a signal every ten minutes or execute orders.
+    """
+    asset = checked_asset(asset)
+    now = datetime.now(timezone.utc)
+
+    # Retrieve manual observation from the SAME store used by POST endpoint.
+    with _manual_lock:
+        observation = _manual_prices.get(asset)
+    if observation is None:
+        return {"asset": asset, "signal": "WAIT", "reason": "Enter a manual price first"}
+    observed_at = datetime.fromisoformat(observation["timestamp"])
+    manual_age = (now - observed_at).total_seconds()
+    if manual_age < 0 or manual_age > MANUAL_MAX_AGE_SECONDS:
+        return {"asset": asset, "signal": "WAIT", "reason": "Manual price is stale",
+                "manual_age_seconds": round(manual_age, 1)}
+
+    # Load recent completed OHLC bars. Never turn a manual price into a fake candle.
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Candle).where(Candle.asset == asset)
+            .order_by(Candle.start_time.desc()).limit(100)
+        ).all()
+    if len(rows) < 40:
+        return {"asset": asset, "signal": "WAIT", "reason": "Need at least 40 historical candles"}
+
+    frame = pd.DataFrame([{
+        "time": pd.Timestamp(r.start_time, tz="UTC") if r.start_time.tzinfo is None
+                else pd.Timestamp(r.start_time).tz_convert("UTC"),
+        "open": float(r.open), "high": float(r.high),
+        "low": float(r.low), "close": float(r.close)
+    } for r in reversed(rows)]).set_index("time").sort_index()
+
+    # A Yahoo 1-minute candle's timestamp denotes the opening time.
+    # Ignore the currently forming bar, even if it has already been stored.
+    now_ts = pd.Timestamp(now)
+    frame = frame.loc[frame.index + pd.Timedelta(minutes=1) <= now_ts]
+    if len(frame) < 40:
+        return {"asset": asset, "signal": "WAIT", "reason": "Not enough completed candles"}
+
+    candle_end = frame.index[-1] + pd.Timedelta(minutes=1)
+    candle_age = (now_ts - candle_end).total_seconds()
+    if candle_age < 0 or candle_age > SCALP_MAX_CANDLE_AGE_SECONDS:
+        return {"asset": asset, "signal": "WAIT", "reason": "Yahoo indicator candles are stale",
+                "candle_age_seconds": round(candle_age, 1),
+                "manual_price": observation["price"]}
+
+    # Ensure the last 35 completed bars are truly consecutive one-minute bars.
+    recent = frame.tail(35)
+    gaps = recent.index.to_series().diff().dropna()
+    if not gaps.eq(pd.Timedelta(minutes=1)).all():
+        return {"asset": asset, "signal": "WAIT", "reason": "Gaps in recent 1-minute candles"}
+
+    close = frame["close"]
+    ema9 = close.ewm(span=9, adjust=False, min_periods=9).mean()
+    ema21 = close.ewm(span=21, adjust=False, min_periods=21).mean()
+    # RSI with Wilder-style smoothing.
+    change = close.diff()
+    gain = change.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    loss = (-change.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    if loss.iloc[-1] == 0:
+        rsi = 100.0 if gain.iloc[-1] > 0 else 50.0
+    else:
+        rs = gain.iloc[-1] / loss.iloc[-1]
+        rsi = 100 - 100 / (1 + rs)
+    macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+    macd_hist = float((macd_line - macd_signal).iloc[-1])
+
+    # Breakout uses the prior 10 completed bars; exclude the last bar.
+    prior = frame.iloc[-11:-1]
+    previous_high = float(prior.high.max())
+    previous_low = float(prior.low.min())
+    price = float(observation["price"])
+    bullish = float(ema9.iloc[-1]) > float(ema21.iloc[-1]) and rsi > 55 and macd_hist > 0
+    bearish = float(ema9.iloc[-1]) < float(ema21.iloc[-1]) and rsi < 45 and macd_hist < 0
+    trend = "BULLISH" if bullish else "BEARISH" if bearish else "SIDEWAYS / MIXED"
+    if bullish and price > previous_high:
+        signal = "CALL"
+        direction = 1
+    elif bearish and price < previous_low:
+        signal = "PUT"
+        direction = -1
+    else:
+        signal = "WAIT"
+        direction = 0
+
+    levels = None
+    if direction:
+        levels = {
+            "reference_entry": round(price, 2),
+            "target_1": round(price + direction * SCALP_TARGET_1, 2),
+            "target_2": round(price + direction * SCALP_TARGET_2, 2),
+            "stop_loss": round(price - direction * SCALP_STOP, 2),
+            "gross_risk_reward_t1": 1.25,
+            "gross_risk_reward_t2": 2.5,
+        }
+    return {
+        "asset": asset,
+        "price_source": "manual",
+        "manual_price": price,
+        "manual_age_seconds": round(manual_age, 1),
+        "latest_completed_candle": candle_end.isoformat(),
+        "candle_age_seconds": round(candle_age, 1),
+        "trend": trend,
+        "signal": signal,
+        "horizon_minutes": SCALP_HORIZON_MINUTES,
+        "indicators": {"ema9": round(float(ema9.iloc[-1]), 2),
+                       "ema21": round(float(ema21.iloc[-1]), 2),
+                       "rsi14": round(float(rsi), 2),
+                       "macd_histogram": round(macd_hist, 4),
+                       "previous_10_bar_high": round(previous_high, 2),
+                       "previous_10_bar_low": round(previous_low, 2)},
+        "levels": levels,
+        "reason": "Momentum and breakout confirmed" if direction else "No confirmed momentum breakout",
+        "warning": "Experimental paper signal. Targets are underlying points, not option premiums; not backtested or guaranteed."
+    }
+
+
+# Unified read-only analysis: PostgreSQL Yahoo candles + manual price + ML + news.
+@app.get("/api/analysis/{asset}")
+def combined_analysis(asset: str):
+    from analysis_engine import analyze_market
+    asset = checked_asset(asset)
+    with _manual_lock:
+        observation = _manual_prices.get(asset)
+    return analyze_market(
+        asset,
+        manual_price=observation["price"] if observation else None,
+        manual_timestamp=observation["timestamp"] if observation else None,
+    )
+==================
+
+
+Then replace both files with the downloaded versions.
+
+3. Verify the code
+python3 -m py_compile main.py analysis_engine.py
+
+No output means the syntax check passed.
+
+4. Start FastAPI
+python3 -m uvicorn main:app --host 127.0.0.1 --port 8000
+5. Open the combined analysis
+
+In Firefox, open:
+
+http://127.0.0.1:8000/docs
+
+Find the new endpoint:
+
+GET /api/analysis/{asset}
+
+Enter:
+
+
+
+
+
