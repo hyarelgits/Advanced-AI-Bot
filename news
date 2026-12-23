@@ -63,5 +63,165 @@ If both news requests and database writes succeed:
 NIFTY news: 1
 WTI news: 1
 
+====================
+
+
+
+Next step: Collect NIFTY and WTI news
+Run this command in your Ubuntu terminal:
+
+
+
+python3 -c "from news import update_news; print('NIFTY:', update_news('nifty')); print('WTI:', update_news('wti'))"
+This should:
+
+Fetch recent financial headlines.
+Analyze sentiment using VADER.
+Store snapshots in PostgreSQL.
+Display the results.
+Expected output format
+
+
+NIFTY: {'headline_count': 12, 'sentiment': 0.15}
+WTI: {'headline_count': 8, 'sentiment': -0.12}
+These are illustrative values, not actual news results.
+
+After that
+Verify the database:
+
+
+
+python3 -c "from database import SessionLocal,NewsSnapshot; from sqlalchemy import select,func; db=SessionLocal(); print('NIFTY:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='nifty'))); print('WTI:',db.scalar(select(func.count()).select_from(NewsSnapshot).where(NewsSnapshot.asset=='wti'))); db.close()"
+Next action: Run the first command and share its output.
+
+Once news snapshots are stored, we can connect them to your dashboard. Integrating news into ML predictions will require separate historical validation.Hyarel, good progress! ✅
+
+Your screenshot confirms:
+
+
+
+Successfully installed vaderSentiment-3.3.2
+And:
+
+
+
+python3 news.py
+completed without an error.
+
+Why was there no output?
+Your news.py appears to define the update_news() function without calling it automatically.
+
+Next step: Execute the news collector
+Run:
+
+
+
+python3 -c "from news import update_news; print('NIFTY:', update_news('nifty')); print('WTI:', update_news('wti'))"
+This will attempt to collect news sentiment for both markets and save the snapshots in PostgreSQL.
+
+Expected output format
+
+
+NIFTY: {'headline_count': 10, 'sentiment': 0.12}
+WTI: {'headline_count': 15, 'sentiment': -0.08}
+These are examples only.
+
+What happens next?
+Once the command succeeds, we'll verify that your news sentiment snapshots are stored in PostgreSQL.
+
+**Run the command above and share its output.**Hyarel, vaderSentiment is installed successfully. ✅
+
+Your screenshot also shows that:
+
+
+
+python3 news.py
+completed without errors.
+
+However, this does not confirm that news was collected.
+
+Next step: Collect NIFTY and WTI news
+Run:
+
+
+
+python3 -c "from news import update_news; print('NIFTY:', update_news('nifty')); print('WTI:', update_news('wti'))"
+This calls your existing news-collection function for both markets.
+
+It should fetch headlines, calculate VADER sentiment and store snapshots in PostgreSQL.
+
+Expected output format:
+
+
+
+NIFTY: {'headline_count': 10, 'sentiment': 0.12}
+WTI: {'headline_count': 15, 'sentiment': -0.08}
+These numbers are examples.
+
+After that
+We'll verify the stored news using your existing /api/news/nifty and /api/news/wti endpoints.
+
+**Run the command and share the output.**Hyarel, your screenshot confirms that vaderSentiment installed successfully. ✅
+
+Running python3 news.py returned to the terminal without an error, but that does not prove news was collected.
+
+Next step: Run the news collector
+Execute:
+
+
+
+python3 -c "from news import update_news; print('NIFTY:', update_news('nifty')); print('WTI:', update_news('wti'))"
+This calls the existing news-processing function for both markets.
+
+Expected result
+You should see output similar to:
+
+
+
+NIFTY: {'headline_count': 10, 'sentiment': 0.12}
+WTI: {'headline_count': 15, 'sentiment': -0.08}
+These are example values.
+
+Then verify through FastAPI
+Open:
+
+http://127.0.0.1:8000/api/news/nifty
+http://127.0.0.1:8000/api/news/wti
+If news snapshots were stored successfully, the endpoints should return the latest headline counts, sentiment scores and timestamps.
+
+Your next action: Run the news-collection command above. If it fails, share the exact error.Hyarel, your screenshot confirms that vaderSentiment installed successfully. ✅
+
+Running python3 news.py returned to the terminal without an error, but that does not prove news was collected.
+
+Next step: Run the news collector
+Execute:
+
+
+
+python3 -c "from news import update_news; print('NIFTY:', update_news('nifty')); print('WTI:', update_news('wti'))"
+This calls the existing news-processing function for both markets.
+
+Expected result
+You should see output similar to:
+
+
+
+NIFTY: {'headline_count': 10, 'sentiment': 0.12}
+WTI: {'headline_count': 15, 'sentiment': -0.08}
+These are example values.
+
+Then verify through FastAPI
+Open:
+
+http://127.0.0.1:8000/api/news/nifty
+http://127.0.0.1:8000/api/news/wti
+If news snapshots were stored successfully, the endpoints should return the latest headline counts, sentiment scores and timestamps.
+
+Your next action: Run the news-collection command above. If it fails, share the exact error.
+
+
+
+
+
 
 
