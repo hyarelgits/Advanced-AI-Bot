@@ -1,0 +1,192 @@
+Step 1: Open your backend
+In Ubuntu:
+
+
+
+cd ~/Advanced-AI-Bot/backend
+source venv/bin/activate
+Your existing backend already contains:
+
+
+
+feed.py
+ml.py
+main
+database.py
+config.py
+We will create a separate module for manual prices.
+
+Step 2: Create manual_price.py
+Run:
+
+
+
+nano manual_price.py
+Paste this complete code:
+
+
+"""
+Manual market-price input for paper-trading research.
+
+Stores prices in memory.
+Does not modify Yahoo Finance candles.
+Does not execute trades.
+"""
+
+# Import datetime utilities.
+from datetime import datetime, timezone
+
+# Import FastAPI components.
+from fastapi import APIRouter, HTTPException
+
+# Import Pydantic validation.
+from pydantic import BaseModel, Field
+
+# Create API router.
+router = APIRouter(prefix="/market", tags=["Market"])
+
+# Store latest manually entered prices.
+# This is temporary in-memory storage.
+manual_prices = {}
+
+
+# Define the incoming request.
+class ManualPriceInput(BaseModel):
+
+    # Market identifier.
+    asset: str
+
+    # Positive market price.
+    price: float = Field(gt=0)
+
+
+# Endpoint for submitting a manual price.
+@router.post("/manual-price")
+def set_manual_price(data: ManualPriceInput):
+
+    # Normalize market name.
+    asset = data.asset.lower().strip()
+
+    # Only accept supported markets.
+    if asset not in ("nifty", "wti"):
+        raise HTTPException(
+            status_code=400,
+            detail="Supported assets: nifty, wti"
+        )
+
+    # Record server receipt time.
+    timestamp = datetime.now(timezone.utc)
+
+    # Save price in memory.
+    manual_prices[asset] = {
+        "asset": asset,
+        "price": data.price,
+        "timestamp": timestamp.isoformat(),
+        "source": "manual"
+    }
+
+    # Return saved observation.
+    return manual_prices[asset]
+
+
+# Endpoint for retrieving the latest manual price.
+@router.get("/manual-price/{asset}")
+def get_manual_price(asset: str):
+
+    # Normalize market name.
+    asset = asset.lower().strip()
+
+    # Find stored price.
+    observation = manual_prices.get(asset)
+
+    # Handle missing observations.
+    if observation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No manual price entered"
+        )
+
+    # Calculate price age.
+    recorded = datetime.fromisoformat(
+        observation["timestamp"]
+    )
+
+    age = (
+        datetime.now(timezone.utc) - recorded
+    ).total_seconds()
+
+    # Reject prices older than 60 seconds.
+    if age > 60:
+        raise HTTPException(
+            status_code=409,
+            detail="Manual price is stale"
+        )
+
+    # Return current observation.
+    return {
+        **observation,
+        "age_seconds": round(age, 1)
+    }
+
+
+
+=================
+
+
+Save using Ctrl + O, Enter, Ctrl + X.
+
+Important: This first version stores prices in memory. They disappear when FastAPI restarts and are not shared between multiple worker processes.
+
+Step 3: Install FastAPI dependencies
+
+Run:
+
+python3 -m pip install fastapi uvicorn
+
+
+
+Step 4: Locate your existing FastAPI application
+
+Your backend has a file named main without a .py extension.
+
+Check it:
+
+ls -l main main.py
+
+If main.py exists, inspect it:
+
+grep -n "FastAPI\|include_router" main.py
+
+If the application is in main.py, add these lines after your FastAPI app is created:
+
+from manual_price import router as manual_price_router
+ 
+app.include_router(manual_price_router)
+
+Do not create a second FastAPI application. Use your existing app.
+
+If your file is named main rather than main.py, rename it only after checking how your project starts the backend.
+
+Step 5: Start FastAPI
+
+If your application is in main.py, run:
+
+python3 -m uvicorn main:app --host 127.0.0.1 --port 8000
+
+Expected startup output includes:
+
+Application startup complete.
+Step 6: Enter a manual NIFTY price
+
+Open a second Ubuntu terminal.
+
+Run:
+
+
+curl -X POST "http://127.0.0.1:8000/market/manual-price" \
+  -H "Content-Type: application/json" \
+  -d '{"asset":"nifty","price":25450.50}'
+
+
+
+
