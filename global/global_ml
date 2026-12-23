@@ -1,0 +1,100 @@
+"""Experimental NIFTY global-market model, trained on synchronized features.
+Run: python3 global_ml.py --train
+     python3 global_ml.py --predict
+No trades. No guaranteed 75-85% accuracy. Use sufficient overlapping history.
+"""
+import argparse
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix
+from global_features import make_global_features
+
+MODEL = Path(__file__).resolve().parent / 'models' / 'nifty_global_model.joblib'
+HORIZON = 10
+MIN_TRAIN = 400
+MIN_TEST = 100
+
+
+def dataset():
+    frame = make_global_features()
+    if len(frame) < MIN_TRAIN + MIN_TEST + HORIZON:
+        raise ValueError('Insufficient NIFTY history; collect more sessions')
+    # A 10-bar target is valid only if all intermediate NIFTY bars are consecutive.
+    times = pd.Series(frame.index, index=frame.index)
+    valid = times.shift(-HORIZON).sub(times).eq(pd.Timedelta(minutes=HORIZON))
+    contiguous = times.diff().eq(pd.Timedelta(minutes=1))
+    valid &= contiguous.rolling(HORIZON).sum().shift(-HORIZON).eq(HORIZON)
+    future = frame.nifty_close.shift(-HORIZON)
+    change = future / frame.nifty_close - 1
+    # Neutral returns are retained as class 0 for this binary baseline.
+    frame['target'] = np.where(valid, (change > 0).astype(float), np.nan)
+    # Global data may be absent while exchanges are closed. Missing values are
+    # handled by HistGradientBoosting; no forward-fill or invented prices.
+    feature_names = [c for c in frame.columns if c not in ('nifty_close', 'target')]
+    data = frame.dropna(subset=['target']).copy()
+    return data, feature_names
+
+
+def train():
+    data, features = dataset()
+    cut = int(len(data) * .8)
+    # Purge label overlap at split boundary.
+    train = data.iloc[:cut-HORIZON]
+    test = data.iloc[cut:]
+    if len(train) < MIN_TRAIN or len(test) < MIN_TEST or train.target.nunique() < 2:
+        raise ValueError('Insufficient train/test rows or only one training class')
+    model = HistGradientBoostingClassifier(max_iter=200, max_depth=3,
+                                           learning_rate=.04, l2_regularization=5,
+                                           random_state=42)
+    model.fit(train[features], train.target.astype(int))
+    predicted = model.predict(test[features])
+    truth = test.target.astype(int)
+    metrics = {
+        'test_rows': len(test),
+        'accuracy': float(accuracy_score(truth, predicted)),
+        'balanced_accuracy': float(balanced_accuracy_score(truth, predicted)),
+        'majority_baseline': float(truth.value_counts(normalize=True).max()),
+        'confusion_matrix': confusion_matrix(truth, predicted, labels=[0,1]).tolist(),
+        'test_start_utc': test.index[0].isoformat(),
+        'test_end_utc': test.index[-1].isoformat(),
+    }
+    MODEL.parent.mkdir(exist_ok=True)
+    joblib.dump({'model': model, 'features': features, 'metrics': metrics,
+                 'trained_at': datetime.now(timezone.utc).isoformat()}, MODEL)
+    print(json.dumps(metrics, indent=2))
+    print('Saved:', MODEL)
+
+
+def predict():
+    if not MODEL.exists():
+        raise ValueError('Train the model first with --train')
+    package = joblib.load(MODEL)  # Load only your own trusted model files.
+    frame = make_global_features()
+    latest = frame.iloc[[-1]]
+    age = (pd.Timestamp.now(tz='UTC') - latest.index[-1] - pd.Timedelta(minutes=1)).total_seconds()
+    metrics = package['metrics']
+    p_up = float(package['model'].predict_proba(latest[package['features']])[0,1])
+    valid = (0 <= age <= 120 and metrics['balanced_accuracy'] > .5
+             and metrics['accuracy'] > metrics['majority_baseline'])
+    print(json.dumps({
+        'candle_utc': latest.index[-1].isoformat(),
+        'candle_age_seconds': round(age, 1),
+        'p_up_uncalibrated': round(p_up, 4),
+        'directional_bias': 'CALL' if p_up >= .5 else 'PUT',
+        'paper_signal': ('CALL' if p_up >= .6 else 'PUT' if p_up <= .4 else 'WAIT') if valid else 'WAIT',
+        'reason': 'Research-only global model; no options execution',
+        'test_metrics': metrics
+    }, indent=2))
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--train', action='store_true')
+    group.add_argument('--predict', action='store_true')
+    args = parser.parse_args()
+    train() if args.train else predict()
